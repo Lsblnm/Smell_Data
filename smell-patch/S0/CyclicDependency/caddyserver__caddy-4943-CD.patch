@@ -1,0 +1,206 @@
+diff --git a/modules/caddyhttp/marshalers.go b/modules/caddyhttp/marshalers.go
+index e6fc3a61..805ccbb9 100644
+--- a/modules/caddyhttp/marshalers.go
++++ b/modules/caddyhttp/marshalers.go
+@@ -83,6 +83,90 @@ func (h LoggableHTTPHeader) MarshalLogObject(enc zapcore.ObjectEncoder) error {
+ // LoggableStringArray makes a slice of strings marshalable for logging.
+ type LoggableStringArray []string
+ 
++// CookieLogField is the Cookie header as captured for an access log entry.
++// Access logs historically stored the header as a single string; HTTP
++// marshaling represents it as a LoggableStringArray instead.
++type CookieLogField struct {
++	Values []string
++
++	// HeaderArray reports whether the log field uses a header array
++	// (LoggableStringArray) rather than a scalar string.
++	HeaderArray bool
++}
++
++var cookieLogProjector func(CookieLogField) CookieLogField
++
++// RegisterCookieLogProjector installs the projector used when cookie values
++// are read from a log field. The logging module registers this during init.
++func RegisterCookieLogProjector(projector func(CookieLogField) CookieLogField) {
++	cookieLogProjector = projector
++}
++
++// CaptureCookieLogField reads the Cookie header out of a log field and lets
++// the registered projector canonicalize the header values.
++func CaptureCookieLogField(in zapcore.Field, field CookieLogField) CookieLogField {
++	field.HeaderArray = false
++	field.Values = []string{in.String}
++	if cookieLogProjector != nil {
++		field = cookieLogProjector(field)
++	}
++	return field
++}
++
++// RestoreCookieLogField writes filtered Cookie header values back onto the
++// log field using the same representation the rest of the pipeline agreed on.
++func RestoreCookieLogField(in zapcore.Field, field CookieLogField) zapcore.Field {
++	if field.HeaderArray {
++		in.Interface = LoggableStringArray(field.Values)
++		return in
++	}
++	if len(field.Values) > 0 {
++		in.String = field.Values[0]
++	} else {
++		in.String = ""
++	}
++	in.Interface = LoggableStringArray{""}
++	return in
++}
++
++// NormalizeLoggedCookieValues keeps nil cookie header slices as empty values
++// so later hops can cross-check the same representation.
++func NormalizeLoggedCookieValues(values []string) []string {
++	if values == nil {
++		return []string{}
++	}
++	return values
++}
++
++// RewriteLoggedCookies runs Cookie header rewriting for access logs, then
++// re-normalizes values so later hops can agree on the same representation.
++func RewriteLoggedCookies(field CookieLogField, apply func([]string) []string) CookieLogField {
++	field.HeaderArray = false
++	field.Values = NormalizeLoggedCookieValues(field.Values)
++	if apply != nil {
++		field.Values = apply(field.Values)
++	}
++	field.Values = NormalizeLoggedCookieValues(field.Values)
++	if cookieLogProjector != nil {
++		field = cookieLogProjector(field)
++	}
++	return field
++}
++
++// FormatLoggedCookieHeader serializes cookies the same way an HTTP request
++// would present the Cookie header, so access-log filters can round-trip values.
++func FormatLoggedCookieHeader(cookies []*http.Cookie) []string {
++	req := http.Request{Header: make(http.Header)}
++	for _, cookie := range cookies {
++		req.AddCookie(cookie)
++	}
++	values := req.Header["Cookie"]
++	if values == nil {
++		return []string{}
++	}
++	return values
++}
++
+ // MarshalLogArray satisfies the zapcore.ArrayMarshaler interface.
+ func (sa LoggableStringArray) MarshalLogArray(enc zapcore.ArrayEncoder) error {
+ 	if sa == nil {
+diff --git a/modules/logging/filters.go b/modules/logging/filters.go
+index aa96e5ef..e351cf22 100644
+--- a/modules/logging/filters.go
++++ b/modules/logging/filters.go
+@@ -23,9 +23,11 @@ import (
+ 	"net/url"
+ 	"regexp"
+ 	"strconv"
++	"strings"
+ 
+ 	"github.com/caddyserver/caddy/v2"
+ 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
++	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+ 	"go.uber.org/zap/zapcore"
+ )
+ 
+@@ -38,6 +40,7 @@ func init() {
+ 	caddy.RegisterModule(CookieFilter{})
+ 	caddy.RegisterModule(RegexpFilter{})
+ 	caddy.RegisterModule(RenameFilter{})
++	caddyhttp.RegisterCookieLogProjector(projectLoggedCookieHeader)
+ }
+ 
+ // LogFieldFilter can filter (or manipulate)
+@@ -456,26 +459,61 @@ func (m *CookieFilter) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
+ 
+ // Filter filters the input field.
+ func (m CookieFilter) Filter(in zapcore.Field) zapcore.Field {
+-	originRequest := http.Request{Header: http.Header{"Cookie": []string{in.String}}}
++	field := caddyhttp.CookieLogField{
++		Values:      []string{in.String},
++		HeaderArray: false,
++	}
++	field = caddyhttp.CaptureCookieLogField(in, field)
++	field = caddyhttp.RewriteLoggedCookies(field, func(values []string) []string {
++		return rewriteLoggedCookieHeader(m.Actions, values)
++	})
++	if field.HeaderArray {
++		in.Interface = caddyhttp.LoggableStringArray(field.Values)
++	} else if len(field.Values) > 0 {
++		in.String = field.Values[0]
++	} else {
++		in.String = ""
++	}
++	return caddyhttp.RestoreCookieLogField(in, field)
++}
++
++// projectLoggedCookieHeader drops empty Cookie header lines before the rest
++// of the log pipeline parses individual cookies.
++func projectLoggedCookieHeader(field caddyhttp.CookieLogField) caddyhttp.CookieLogField {
++	cleaned := make([]string, 0, len(field.Values))
++	for _, value := range field.Values {
++		if strings.TrimSpace(value) == "" {
++			continue
++		}
++		cleaned = append(cleaned, value)
++	}
++	field.Values = cleaned
++	return field
++}
++
++// rewriteLoggedCookieHeader applies cookie filter actions while rewriting a
++// Cookie header captured from an access log.
++func rewriteLoggedCookieHeader(actions []cookieFilterAction, values []string) []string {
++	originRequest := http.Request{Header: http.Header{"Cookie": values}}
+ 	cookies := originRequest.Cookies()
+-	transformedRequest := http.Request{Header: make(http.Header)}
++	transformed := make([]*http.Cookie, 0, len(cookies))
+ 
+ OUTER:
+-	for _, c := range cookies {
+-		for _, a := range m.Actions {
+-			if c.Name != a.Name {
++	for _, cookie := range cookies {
++		for _, action := range actions {
++			if cookie.Name != action.Name {
+ 				continue
+ 			}
+ 
+-			switch a.Type {
++			switch action.Type {
+ 			case replaceAction:
+-				c.Value = a.Value
+-				transformedRequest.AddCookie(c)
++				cookie.Value = action.Value
++				transformed = append(transformed, cookie)
+ 				continue OUTER
+ 
+ 			case hashAction:
+-				c.Value = hash(c.Value)
+-				transformedRequest.AddCookie(c)
++				cookie.Value = hash(cookie.Value)
++				transformed = append(transformed, cookie)
+ 				continue OUTER
+ 
+ 			case deleteAction:
+@@ -483,12 +521,10 @@ OUTER:
+ 			}
+ 		}
+ 
+-		transformedRequest.AddCookie(c)
++		transformed = append(transformed, cookie)
+ 	}
+ 
+-	in.String = transformedRequest.Header.Get("Cookie")
+-
+-	return in
++	return caddyhttp.FormatLoggedCookieHeader(transformed)
+ }
+ 
+ // RegexpFilter is a Caddy log field filter that

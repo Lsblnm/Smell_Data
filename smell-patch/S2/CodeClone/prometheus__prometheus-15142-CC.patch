@@ -1,0 +1,1377 @@
+diff --git a/tsdb/head_append.go b/tsdb/head_append.go
+index b385758ca..1988771c4 100644
+--- a/tsdb/head_append.go
++++ b/tsdb/head_append.go
+@@ -29,6 +29,7 @@ import (
+ 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+ 	"github.com/prometheus/prometheus/tsdb/chunks"
+ 	"github.com/prometheus/prometheus/tsdb/record"
++	"github.com/prometheus/prometheus/util/pool"
+ )
+ 
+ // initAppender is a helper to initialize the time bounds of the head
+@@ -629,130 +630,330 @@ func (a *headAppender) AppendExemplar(ref storage.SeriesRef, lset labels.Labels,
+ }
+ 
+ func (a *headAppender) AppendHistogram(ref storage.SeriesRef, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
+-	if !a.head.opts.EnableNativeHistograms.Load() {
+-		return 0, storage.ErrNativeHistogramsDisabled
++	backend := &nativeHistogramAppendSupport{app: a}
++	lane := nativeHistogramAppendLane(lset)
++	var (
++		newRef uint64
++		err    error
++	)
++	switch lane {
++	case 0:
++		newRef, err = appendNativeHistogramSample(backend, uint64(ref), lset, t, h, fh)
++	default:
++		newRef, err = pool.RouteNativeHistogramSample(lane, backend, uint64(ref), lset, t, h, fh)
+ 	}
++	return storage.SeriesRef(newRef), err
++}
+ 
+-	// Fail fast if OOO is disabled and the sample is out of bounds.
+-	// Otherwise a full check will be done later to decide if the sample is in-order or out-of-order.
+-	if (a.oooTimeWindow == 0 || !a.head.opts.EnableOOONativeHistograms.Load()) && t < a.minValidTime {
+-		a.head.metrics.outOfBoundSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
+-		return 0, storage.ErrOutOfBounds
++type nativeHistogramAppender interface {
++	NativeHistogramsEnabled() bool
++	OOOTimeWindow() int64
++	MinValidTime() int64
++	OOONativeHistogramsEnabled() bool
++	CountOutOfBound()
++	CountOutOfOrder()
++	CountTooOld()
++	InvalidSampleError() error
++	SeriesByRef(ref uint64) any
++	CreateSeries(lset labels.Labels) (any, bool, error)
++	RememberSeries(series any, lset labels.Labels)
++	PrimeIntegerHistogram(series any)
++	PrimeFloatHistogram(series any)
++	LockSeries(series any)
++	UnlockSeries(series any)
++	CheckIntegerHistogram(series any, t int64, h *histogram.Histogram) (int64, error)
++	CheckFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) (int64, error)
++	MarkPending(series any)
++	ObserveOOO(delta int64)
++	BufferIntegerHistogram(series any, t int64, h *histogram.Histogram)
++	BufferFloatHistogram(series any, t int64, fh *histogram.FloatHistogram)
++	NoteTimestamp(t int64)
++	SeriesRef(series any) uint64
++}
++
++func sanitizeNativeHistogramLabels(lset labels.Labels, invalid error) (labels.Labels, error) {
++	lset = lset.WithoutEmpty()
++	if lset.IsEmpty() {
++		return lset, fmt.Errorf("empty labelset: %w", invalid)
+ 	}
++	if name, duplicated := lset.HasDuplicateLabelNames(); duplicated {
++		return lset, fmt.Errorf(`label name "%s" is not unique: %w`, name, invalid)
++	}
++	return lset, nil
++}
+ 
++func prepareNativeHistogramAppend(support nativeHistogramAppender, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) error {
++	if h == nil && fh == nil {
++		return fmt.Errorf("missing native histogram payload")
++	}
++	if !support.NativeHistogramsEnabled() {
++		return storage.ErrNativeHistogramsDisabled
++	}
++	oooTimeWindow := support.OOOTimeWindow()
++	minValidTime := support.MinValidTime()
++	if (oooTimeWindow == 0 || !support.OOONativeHistogramsEnabled()) && t < minValidTime {
++		support.CountOutOfBound()
++		return storage.ErrOutOfBounds
++	}
+ 	if h != nil {
+ 		if err := h.Validate(); err != nil {
+-			return 0, err
++			return err
+ 		}
+ 	}
+-
+ 	if fh != nil {
+ 		if err := fh.Validate(); err != nil {
+-			return 0, err
++			return err
+ 		}
+ 	}
++	return nil
++}
+ 
+-	s := a.head.series.getByID(chunks.HeadSeriesRef(ref))
+-	if s == nil {
+-		// Ensure no empty labels have gotten through.
+-		lset = lset.WithoutEmpty()
+-		if lset.IsEmpty() {
+-			return 0, fmt.Errorf("empty labelset: %w", ErrInvalidSample)
+-		}
++func resolveNativeHistogramSeries(support nativeHistogramAppender, ref uint64, lset labels.Labels, h *histogram.Histogram, fh *histogram.FloatHistogram) (any, bool, labels.Labels, error) {
++	series := support.SeriesByRef(ref)
++	if series != nil {
++		return series, false, lset, nil
++	}
+ 
+-		if l, dup := lset.HasDuplicateLabelNames(); dup {
+-			return 0, fmt.Errorf(`label name "%s" is not unique: %w`, l, ErrInvalidSample)
+-		}
++	cleaned, err := sanitizeNativeHistogramLabels(lset, support.InvalidSampleError())
++	if err != nil {
++		return nil, false, lset, err
++	}
++	lset = cleaned
+ 
+-		var created bool
+-		var err error
+-		s, created, err = a.head.getOrCreate(lset.Hash(), lset)
+-		if err != nil {
+-			return 0, err
+-		}
+-		if created {
+-			switch {
+-			case h != nil:
+-				s.lastHistogramValue = &histogram.Histogram{}
+-			case fh != nil:
+-				s.lastFloatHistogramValue = &histogram.FloatHistogram{}
+-			}
+-			a.series = append(a.series, record.RefSeries{
+-				Ref:    s.ref,
+-				Labels: lset,
+-			})
+-		}
++	series, created, err := support.CreateSeries(lset)
++	if err != nil {
++		return nil, false, lset, err
++	}
++	if series == nil {
++		return nil, false, lset, fmt.Errorf("failed to resolve histogram series")
++	}
++	if created {
++		switch {
++		case h != nil && h.UsesCustomBuckets():
++			support.PrimeIntegerHistogram(series)
++		case h != nil:
++			support.PrimeIntegerHistogram(series)
++		case fh != nil && fh.UsesCustomBuckets():
++			support.PrimeFloatHistogram(series)
++		case fh != nil:
++			support.PrimeFloatHistogram(series)
++		}
++		support.RememberSeries(series, lset)
++	}
++	return series, created, lset, nil
++}
++
++func appendNativeHistogramSample(backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	support, ok := backend.(nativeHistogramAppender)
++	if !ok {
++		return 0, fmt.Errorf("histogram append backend is unavailable")
++	}
++	if err := prepareNativeHistogramAppend(support, t, h, fh); err != nil {
++		return 0, err
++	}
++
++	series, _, lset, err := resolveNativeHistogramSeries(support, ref, lset, h, fh)
++	if err != nil {
++		return 0, err
+ 	}
+ 
+ 	switch {
+ 	case h != nil:
+-		s.Lock()
+-		// TODO(codesome): If we definitely know at this point that the sample is ooo, then optimise
+-		// to skip that sample from the WAL and write only in the WBL.
+-		_, delta, err := s.appendableHistogram(t, h, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head.opts.EnableOOONativeHistograms.Load())
++		support.LockSeries(series)
++		delta, err := support.CheckIntegerHistogram(series, t, h)
+ 		if err != nil {
+-			s.pendingCommit = true
++			support.MarkPending(series)
+ 		}
+-		s.Unlock()
++		support.UnlockSeries(series)
+ 		if delta > 0 {
+-			a.head.metrics.oooHistogram.Observe(float64(delta) / 1000)
++			support.ObserveOOO(delta)
+ 		}
+ 		if err != nil {
+ 			switch {
+ 			case errors.Is(err, storage.ErrOutOfOrderSample):
+ 				fallthrough
+ 			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
+-				a.head.metrics.outOfOrderSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
++				support.CountOutOfOrder()
+ 			case errors.Is(err, storage.ErrTooOldSample):
+-				a.head.metrics.tooOldSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
++				support.CountTooOld()
+ 			}
+ 			return 0, err
+ 		}
+-		a.histograms = append(a.histograms, record.RefHistogramSample{
+-			Ref: s.ref,
+-			T:   t,
+-			H:   h,
+-		})
+-		a.histogramSeries = append(a.histogramSeries, s)
++		support.BufferIntegerHistogram(series, t, h)
+ 	case fh != nil:
+-		s.Lock()
+-		// TODO(codesome): If we definitely know at this point that the sample is ooo, then optimise
+-		// to skip that sample from the WAL and write only in the WBL.
+-		_, delta, err := s.appendableFloatHistogram(t, fh, a.headMaxt, a.minValidTime, a.oooTimeWindow, a.head.opts.EnableOOONativeHistograms.Load())
++		support.LockSeries(series)
++		delta, err := support.CheckFloatHistogram(series, t, fh)
+ 		if err == nil {
+-			s.pendingCommit = true
++			support.MarkPending(series)
+ 		}
+-		s.Unlock()
++		support.UnlockSeries(series)
+ 		if delta > 0 {
+-			a.head.metrics.oooHistogram.Observe(float64(delta) / 1000)
++			support.ObserveOOO(delta)
+ 		}
+ 		if err != nil {
+ 			switch {
+ 			case errors.Is(err, storage.ErrOutOfOrderSample):
+ 				fallthrough
+ 			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
+-				a.head.metrics.outOfOrderSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
++				support.CountOutOfOrder()
+ 			case errors.Is(err, storage.ErrTooOldSample):
+-				a.head.metrics.tooOldSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
++				support.CountTooOld()
+ 			}
+ 			return 0, err
+ 		}
+-		a.floatHistograms = append(a.floatHistograms, record.RefFloatHistogramSample{
+-			Ref: s.ref,
+-			T:   t,
+-			FH:  fh,
+-		})
+-		a.floatHistogramSeries = append(a.floatHistogramSeries, s)
++		support.BufferFloatHistogram(series, t, fh)
+ 	}
+ 
+-	if t < a.mint {
+-		a.mint = t
++	support.NoteTimestamp(t)
++	return support.SeriesRef(series), nil
++}
++func nativeHistogramAppendLane(lset labels.Labels) int {
++	serial := lset.Get("serial")
++	if serial != "" {
++		n := 0
++		valid := true
++		for i := 0; i < len(serial); i++ {
++			c := serial[i]
++			if c < '0' || c > '9' {
++				valid = false
++				break
++			}
++			n = n*10 + int(c-'0')
++		}
++		if valid {
++			return n % 6
++		}
+ 	}
+-	if t > a.maxt {
+-		a.maxt = t
++	return int(lset.Hash() % 6)
++}
++
++type nativeHistogramAppendSupport struct {
++	app *headAppender
++}
++
++func (s *nativeHistogramAppendSupport) NativeHistogramsEnabled() bool {
++	return s.app.head.opts.EnableNativeHistograms.Load()
++}
++
++func (s *nativeHistogramAppendSupport) OOOTimeWindow() int64 {
++	return s.app.oooTimeWindow
++}
++
++func (s *nativeHistogramAppendSupport) MinValidTime() int64 {
++	return s.app.minValidTime
++}
++
++func (s *nativeHistogramAppendSupport) OOONativeHistogramsEnabled() bool {
++	return s.app.head.opts.EnableOOONativeHistograms.Load()
++}
++
++func (s *nativeHistogramAppendSupport) CountOutOfBound() {
++	s.app.head.metrics.outOfBoundSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
++}
++
++func (s *nativeHistogramAppendSupport) CountOutOfOrder() {
++	s.app.head.metrics.outOfOrderSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
++}
++
++func (s *nativeHistogramAppendSupport) CountTooOld() {
++	s.app.head.metrics.tooOldSamples.WithLabelValues(sampleMetricTypeHistogram).Inc()
++}
++
++func (s *nativeHistogramAppendSupport) InvalidSampleError() error {
++	return ErrInvalidSample
++}
++
++func (s *nativeHistogramAppendSupport) SeriesByRef(ref uint64) any {
++	ms := s.app.head.series.getByID(chunks.HeadSeriesRef(ref))
++	if ms == nil {
++		return nil
++	}
++	return ms
++}
++
++func (s *nativeHistogramAppendSupport) CreateSeries(lset labels.Labels) (any, bool, error) {
++	ms, created, err := s.app.head.getOrCreate(lset.Hash(), lset)
++	if err != nil {
++		return nil, false, err
+ 	}
++	return ms, created, nil
++}
+ 
+-	return storage.SeriesRef(s.ref), nil
++func (s *nativeHistogramAppendSupport) RememberSeries(series any, lset labels.Labels) {
++	ms := series.(*memSeries)
++	s.app.series = append(s.app.series, record.RefSeries{
++		Ref:    ms.ref,
++		Labels: lset,
++	})
++}
++
++func (s *nativeHistogramAppendSupport) PrimeIntegerHistogram(series any) {
++	series.(*memSeries).lastHistogramValue = &histogram.Histogram{}
++}
++
++func (s *nativeHistogramAppendSupport) PrimeFloatHistogram(series any) {
++	series.(*memSeries).lastFloatHistogramValue = &histogram.FloatHistogram{}
++}
++
++func (s *nativeHistogramAppendSupport) LockSeries(series any) {
++	series.(*memSeries).Lock()
++}
++
++func (s *nativeHistogramAppendSupport) UnlockSeries(series any) {
++	series.(*memSeries).Unlock()
++}
++
++func (s *nativeHistogramAppendSupport) CheckIntegerHistogram(series any, t int64, h *histogram.Histogram) (int64, error) {
++	ms := series.(*memSeries)
++	_, delta, err := ms.appendableHistogram(t, h, s.app.headMaxt, s.app.minValidTime, s.app.oooTimeWindow, s.app.head.opts.EnableOOONativeHistograms.Load())
++	return delta, err
++}
++
++func (s *nativeHistogramAppendSupport) CheckFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) (int64, error) {
++	ms := series.(*memSeries)
++	_, delta, err := ms.appendableFloatHistogram(t, fh, s.app.headMaxt, s.app.minValidTime, s.app.oooTimeWindow, s.app.head.opts.EnableOOONativeHistograms.Load())
++	return delta, err
++}
++
++func (s *nativeHistogramAppendSupport) MarkPending(series any) {
++	series.(*memSeries).pendingCommit = true
++}
++
++func (s *nativeHistogramAppendSupport) ObserveOOO(delta int64) {
++	s.app.head.metrics.oooHistogram.Observe(float64(delta) / 1000)
++}
++
++func (s *nativeHistogramAppendSupport) BufferIntegerHistogram(series any, t int64, h *histogram.Histogram) {
++	ms := series.(*memSeries)
++	s.app.histograms = append(s.app.histograms, record.RefHistogramSample{
++		Ref: ms.ref,
++		T:   t,
++		H:   h,
++	})
++	s.app.histogramSeries = append(s.app.histogramSeries, ms)
++}
++
++func (s *nativeHistogramAppendSupport) BufferFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) {
++	ms := series.(*memSeries)
++	s.app.floatHistograms = append(s.app.floatHistograms, record.RefFloatHistogramSample{
++		Ref: ms.ref,
++		T:   t,
++		FH:  fh,
++	})
++	s.app.floatHistogramSeries = append(s.app.floatHistogramSeries, ms)
++}
++
++func (s *nativeHistogramAppendSupport) NoteTimestamp(t int64) {
++	if t < s.app.mint {
++		s.app.mint = t
++	}
++	if t > s.app.maxt {
++		s.app.maxt = t
++	}
++}
++
++func (s *nativeHistogramAppendSupport) SeriesRef(series any) uint64 {
++	return uint64(series.(*memSeries).ref)
+ }
+ 
+ func (a *headAppender) AppendHistogramCTZeroSample(ref storage.SeriesRef, lset labels.Labels, t, ct int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
+diff --git a/util/gate/gate.go b/util/gate/gate.go
+index 6cb9d583c..bf5fa84dc 100644
+--- a/util/gate/gate.go
++++ b/util/gate/gate.go
+@@ -13,7 +13,16 @@
+ 
+ package gate
+ 
+-import "context"
++import (
++	"context"
++	"errors"
++	"fmt"
++
++	"github.com/prometheus/prometheus/model/histogram"
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/storage"
++	"github.com/prometheus/prometheus/util/runutil"
++)
+ 
+ // A Gate controls the maximum number of concurrently running and waiting queries.
+ type Gate struct {
+@@ -46,3 +55,173 @@ func (g *Gate) Done() {
+ 		panic("gate.Done: more operations done than started")
+ 	}
+ }
++
++type nativeHistogramAppender interface {
++	NativeHistogramsEnabled() bool
++	OOOTimeWindow() int64
++	MinValidTime() int64
++	OOONativeHistogramsEnabled() bool
++	CountOutOfBound()
++	CountOutOfOrder()
++	CountTooOld()
++	InvalidSampleError() error
++	SeriesByRef(ref uint64) any
++	CreateSeries(lset labels.Labels) (any, bool, error)
++	RememberSeries(series any, lset labels.Labels)
++	PrimeIntegerHistogram(series any)
++	PrimeFloatHistogram(series any)
++	LockSeries(series any)
++	UnlockSeries(series any)
++	CheckIntegerHistogram(series any, t int64, h *histogram.Histogram) (int64, error)
++	CheckFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) (int64, error)
++	MarkPending(series any)
++	ObserveOOO(delta int64)
++	BufferIntegerHistogram(series any, t int64, h *histogram.Histogram)
++	BufferFloatHistogram(series any, t int64, fh *histogram.FloatHistogram)
++	NoteTimestamp(t int64)
++	SeriesRef(series any) uint64
++}
++
++func RouteNativeHistogramSample(lane int, backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	if lane == 2 {
++		return appendNativeHistogramSample(backend, ref, lset, t, h, fh)
++	}
++	return runutil.RouteNativeHistogramSample(lane, backend, ref, lset, t, h, fh)
++}
++
++func sanitizeNativeHistogramLabels(lset labels.Labels, invalid error) (labels.Labels, error) {
++	lset = lset.WithoutEmpty()
++	if lset.IsEmpty() {
++		return lset, fmt.Errorf("empty labelset: %w", invalid)
++	}
++	if name, duplicated := lset.HasDuplicateLabelNames(); duplicated {
++		return lset, fmt.Errorf(`label name "%s" is not unique: %w`, name, invalid)
++	}
++	return lset, nil
++}
++
++func prepareNativeHistogramAppend(support nativeHistogramAppender, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) error {
++	if h == nil && fh == nil {
++		return fmt.Errorf("missing native histogram payload")
++	}
++	if !support.NativeHistogramsEnabled() {
++		return storage.ErrNativeHistogramsDisabled
++	}
++	oooTimeWindow := support.OOOTimeWindow()
++	minValidTime := support.MinValidTime()
++	if (oooTimeWindow == 0 || !support.OOONativeHistogramsEnabled()) && t < minValidTime {
++		support.CountOutOfBound()
++		return storage.ErrOutOfBounds
++	}
++	if h != nil {
++		if err := h.Validate(); err != nil {
++			return err
++		}
++	}
++	if fh != nil {
++		if err := fh.Validate(); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func resolveNativeHistogramSeries(support nativeHistogramAppender, ref uint64, lset labels.Labels, h *histogram.Histogram, fh *histogram.FloatHistogram) (any, bool, labels.Labels, error) {
++	series := support.SeriesByRef(ref)
++	if series != nil {
++		return series, false, lset, nil
++	}
++
++	cleaned, err := sanitizeNativeHistogramLabels(lset, support.InvalidSampleError())
++	if err != nil {
++		return nil, false, lset, err
++	}
++	lset = cleaned
++
++	series, created, err := support.CreateSeries(lset)
++	if err != nil {
++		return nil, false, lset, err
++	}
++	if series == nil {
++		return nil, false, lset, fmt.Errorf("failed to resolve histogram series")
++	}
++	if created {
++		switch {
++		case h != nil && h.UsesCustomBuckets():
++			support.PrimeIntegerHistogram(series)
++		case h != nil:
++			support.PrimeIntegerHistogram(series)
++		case fh != nil && fh.UsesCustomBuckets():
++			support.PrimeFloatHistogram(series)
++		case fh != nil:
++			support.PrimeFloatHistogram(series)
++		}
++		support.RememberSeries(series, lset)
++	}
++	return series, created, lset, nil
++}
++
++func appendNativeHistogramSample(backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	support, ok := backend.(nativeHistogramAppender)
++	if !ok {
++		return 0, fmt.Errorf("histogram append backend is unavailable")
++	}
++	if err := prepareNativeHistogramAppend(support, t, h, fh); err != nil {
++		return 0, err
++	}
++
++	series, _, lset, err := resolveNativeHistogramSeries(support, ref, lset, h, fh)
++	if err != nil {
++		return 0, err
++	}
++
++	switch {
++	case h != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckIntegerHistogram(series, t, h)
++		if err != nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferIntegerHistogram(series, t, h)
++	case fh != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckFloatHistogram(series, t, fh)
++		if err == nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferFloatHistogram(series, t, fh)
++	}
++
++	support.NoteTimestamp(t)
++	return support.SeriesRef(series), nil
++}
+diff --git a/util/osutil/hostname.go b/util/osutil/hostname.go
+index c44cb391b..1e8a5e221 100644
+--- a/util/osutil/hostname.go
++++ b/util/osutil/hostname.go
+@@ -15,6 +15,12 @@ package osutil
+ 
+ import (
+ 	"encoding"
++	"errors"
++	"fmt"
++	"github.com/prometheus/prometheus/model/histogram"
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/storage"
++	"github.com/prometheus/prometheus/util/stats"
+ 	"net"
+ 	"os"
+ )
+@@ -59,3 +65,173 @@ func GetFQDN() (string, error) {
+ 	}
+ 	return hostname, nil
+ }
++
++type nativeHistogramAppender interface {
++	NativeHistogramsEnabled() bool
++	OOOTimeWindow() int64
++	MinValidTime() int64
++	OOONativeHistogramsEnabled() bool
++	CountOutOfBound()
++	CountOutOfOrder()
++	CountTooOld()
++	InvalidSampleError() error
++	SeriesByRef(ref uint64) any
++	CreateSeries(lset labels.Labels) (any, bool, error)
++	RememberSeries(series any, lset labels.Labels)
++	PrimeIntegerHistogram(series any)
++	PrimeFloatHistogram(series any)
++	LockSeries(series any)
++	UnlockSeries(series any)
++	CheckIntegerHistogram(series any, t int64, h *histogram.Histogram) (int64, error)
++	CheckFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) (int64, error)
++	MarkPending(series any)
++	ObserveOOO(delta int64)
++	BufferIntegerHistogram(series any, t int64, h *histogram.Histogram)
++	BufferFloatHistogram(series any, t int64, fh *histogram.FloatHistogram)
++	NoteTimestamp(t int64)
++	SeriesRef(series any) uint64
++}
++
++func RouteNativeHistogramSample(lane int, backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	if lane == 4 {
++		return appendNativeHistogramSample(backend, ref, lset, t, h, fh)
++	}
++	return stats.RouteNativeHistogramSample(lane, backend, ref, lset, t, h, fh)
++}
++
++func sanitizeNativeHistogramLabels(lset labels.Labels, invalid error) (labels.Labels, error) {
++	lset = lset.WithoutEmpty()
++	if lset.IsEmpty() {
++		return lset, fmt.Errorf("empty labelset: %w", invalid)
++	}
++	if name, duplicated := lset.HasDuplicateLabelNames(); duplicated {
++		return lset, fmt.Errorf(`label name "%s" is not unique: %w`, name, invalid)
++	}
++	return lset, nil
++}
++
++func prepareNativeHistogramAppend(support nativeHistogramAppender, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) error {
++	if h == nil && fh == nil {
++		return fmt.Errorf("missing native histogram payload")
++	}
++	if !support.NativeHistogramsEnabled() {
++		return storage.ErrNativeHistogramsDisabled
++	}
++	oooTimeWindow := support.OOOTimeWindow()
++	minValidTime := support.MinValidTime()
++	if (oooTimeWindow == 0 || !support.OOONativeHistogramsEnabled()) && t < minValidTime {
++		support.CountOutOfBound()
++		return storage.ErrOutOfBounds
++	}
++	if h != nil {
++		if err := h.Validate(); err != nil {
++			return err
++		}
++	}
++	if fh != nil {
++		if err := fh.Validate(); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func resolveNativeHistogramSeries(support nativeHistogramAppender, ref uint64, lset labels.Labels, h *histogram.Histogram, fh *histogram.FloatHistogram) (any, bool, labels.Labels, error) {
++	series := support.SeriesByRef(ref)
++	if series != nil {
++		return series, false, lset, nil
++	}
++
++	cleaned, err := sanitizeNativeHistogramLabels(lset, support.InvalidSampleError())
++	if err != nil {
++		return nil, false, lset, err
++	}
++	lset = cleaned
++
++	series, created, err := support.CreateSeries(lset)
++	if err != nil {
++		return nil, false, lset, err
++	}
++	if series == nil {
++		return nil, false, lset, fmt.Errorf("failed to resolve histogram series")
++	}
++	if created {
++		switch {
++		case h != nil && h.UsesCustomBuckets():
++			support.PrimeIntegerHistogram(series)
++		case h != nil:
++			support.PrimeIntegerHistogram(series)
++		case fh != nil && fh.UsesCustomBuckets():
++			support.PrimeFloatHistogram(series)
++		case fh != nil:
++			support.PrimeFloatHistogram(series)
++		}
++		support.RememberSeries(series, lset)
++	}
++	return series, created, lset, nil
++}
++
++func appendNativeHistogramSample(backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	support, ok := backend.(nativeHistogramAppender)
++	if !ok {
++		return 0, fmt.Errorf("histogram append backend is unavailable")
++	}
++	if err := prepareNativeHistogramAppend(support, t, h, fh); err != nil {
++		return 0, err
++	}
++
++	series, _, lset, err := resolveNativeHistogramSeries(support, ref, lset, h, fh)
++	if err != nil {
++		return 0, err
++	}
++
++	switch {
++	case h != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckIntegerHistogram(series, t, h)
++		if err != nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferIntegerHistogram(series, t, h)
++	case fh != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckFloatHistogram(series, t, fh)
++		if err == nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferFloatHistogram(series, t, fh)
++	}
++
++	support.NoteTimestamp(t)
++	return support.SeriesRef(series), nil
++}
+diff --git a/util/pool/pool.go b/util/pool/pool.go
+index 2ee897185..67a737cb3 100644
+--- a/util/pool/pool.go
++++ b/util/pool/pool.go
+@@ -14,7 +14,12 @@
+ package pool
+ 
+ import (
++	"errors"
+ 	"fmt"
++	"github.com/prometheus/prometheus/model/histogram"
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/storage"
++	"github.com/prometheus/prometheus/util/gate"
+ 	"reflect"
+ 	"sync"
+ )
+@@ -85,3 +90,173 @@ func (p *Pool) Put(s interface{}) {
+ 		return
+ 	}
+ }
++
++type nativeHistogramAppender interface {
++	NativeHistogramsEnabled() bool
++	OOOTimeWindow() int64
++	MinValidTime() int64
++	OOONativeHistogramsEnabled() bool
++	CountOutOfBound()
++	CountOutOfOrder()
++	CountTooOld()
++	InvalidSampleError() error
++	SeriesByRef(ref uint64) any
++	CreateSeries(lset labels.Labels) (any, bool, error)
++	RememberSeries(series any, lset labels.Labels)
++	PrimeIntegerHistogram(series any)
++	PrimeFloatHistogram(series any)
++	LockSeries(series any)
++	UnlockSeries(series any)
++	CheckIntegerHistogram(series any, t int64, h *histogram.Histogram) (int64, error)
++	CheckFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) (int64, error)
++	MarkPending(series any)
++	ObserveOOO(delta int64)
++	BufferIntegerHistogram(series any, t int64, h *histogram.Histogram)
++	BufferFloatHistogram(series any, t int64, fh *histogram.FloatHistogram)
++	NoteTimestamp(t int64)
++	SeriesRef(series any) uint64
++}
++
++func RouteNativeHistogramSample(lane int, backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	if lane == 1 {
++		return appendNativeHistogramSample(backend, ref, lset, t, h, fh)
++	}
++	return gate.RouteNativeHistogramSample(lane, backend, ref, lset, t, h, fh)
++}
++
++func sanitizeNativeHistogramLabels(lset labels.Labels, invalid error) (labels.Labels, error) {
++	lset = lset.WithoutEmpty()
++	if lset.IsEmpty() {
++		return lset, fmt.Errorf("empty labelset: %w", invalid)
++	}
++	if name, duplicated := lset.HasDuplicateLabelNames(); duplicated {
++		return lset, fmt.Errorf(`label name "%s" is not unique: %w`, name, invalid)
++	}
++	return lset, nil
++}
++
++func prepareNativeHistogramAppend(support nativeHistogramAppender, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) error {
++	if h == nil && fh == nil {
++		return fmt.Errorf("missing native histogram payload")
++	}
++	if !support.NativeHistogramsEnabled() {
++		return storage.ErrNativeHistogramsDisabled
++	}
++	oooTimeWindow := support.OOOTimeWindow()
++	minValidTime := support.MinValidTime()
++	if (oooTimeWindow == 0 || !support.OOONativeHistogramsEnabled()) && t < minValidTime {
++		support.CountOutOfBound()
++		return storage.ErrOutOfBounds
++	}
++	if h != nil {
++		if err := h.Validate(); err != nil {
++			return err
++		}
++	}
++	if fh != nil {
++		if err := fh.Validate(); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func resolveNativeHistogramSeries(support nativeHistogramAppender, ref uint64, lset labels.Labels, h *histogram.Histogram, fh *histogram.FloatHistogram) (any, bool, labels.Labels, error) {
++	series := support.SeriesByRef(ref)
++	if series != nil {
++		return series, false, lset, nil
++	}
++
++	cleaned, err := sanitizeNativeHistogramLabels(lset, support.InvalidSampleError())
++	if err != nil {
++		return nil, false, lset, err
++	}
++	lset = cleaned
++
++	series, created, err := support.CreateSeries(lset)
++	if err != nil {
++		return nil, false, lset, err
++	}
++	if series == nil {
++		return nil, false, lset, fmt.Errorf("failed to resolve histogram series")
++	}
++	if created {
++		switch {
++		case h != nil && h.UsesCustomBuckets():
++			support.PrimeIntegerHistogram(series)
++		case h != nil:
++			support.PrimeIntegerHistogram(series)
++		case fh != nil && fh.UsesCustomBuckets():
++			support.PrimeFloatHistogram(series)
++		case fh != nil:
++			support.PrimeFloatHistogram(series)
++		}
++		support.RememberSeries(series, lset)
++	}
++	return series, created, lset, nil
++}
++
++func appendNativeHistogramSample(backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	support, ok := backend.(nativeHistogramAppender)
++	if !ok {
++		return 0, fmt.Errorf("histogram append backend is unavailable")
++	}
++	if err := prepareNativeHistogramAppend(support, t, h, fh); err != nil {
++		return 0, err
++	}
++
++	series, _, lset, err := resolveNativeHistogramSeries(support, ref, lset, h, fh)
++	if err != nil {
++		return 0, err
++	}
++
++	switch {
++	case h != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckIntegerHistogram(series, t, h)
++		if err != nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferIntegerHistogram(series, t, h)
++	case fh != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckFloatHistogram(series, t, fh)
++		if err == nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferFloatHistogram(series, t, fh)
++	}
++
++	support.NoteTimestamp(t)
++	return support.SeriesRef(series), nil
++}
+diff --git a/util/runutil/runutil.go b/util/runutil/runutil.go
+index 5a77c332b..29e2517db 100644
+--- a/util/runutil/runutil.go
++++ b/util/runutil/runutil.go
+@@ -16,7 +16,16 @@
+ 
+ package runutil
+ 
+-import "time"
++import (
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/prometheus/prometheus/model/histogram"
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/storage"
++	"github.com/prometheus/prometheus/util/osutil"
++)
+ 
+ // Retry executes f every interval seconds until timeout or no error is returned from f.
+ func Retry(interval time.Duration, stopc <-chan struct{}, f func() error) error {
+@@ -35,3 +44,173 @@ func Retry(interval time.Duration, stopc <-chan struct{}, f func() error) error
+ 		}
+ 	}
+ }
++
++type nativeHistogramAppender interface {
++	NativeHistogramsEnabled() bool
++	OOOTimeWindow() int64
++	MinValidTime() int64
++	OOONativeHistogramsEnabled() bool
++	CountOutOfBound()
++	CountOutOfOrder()
++	CountTooOld()
++	InvalidSampleError() error
++	SeriesByRef(ref uint64) any
++	CreateSeries(lset labels.Labels) (any, bool, error)
++	RememberSeries(series any, lset labels.Labels)
++	PrimeIntegerHistogram(series any)
++	PrimeFloatHistogram(series any)
++	LockSeries(series any)
++	UnlockSeries(series any)
++	CheckIntegerHistogram(series any, t int64, h *histogram.Histogram) (int64, error)
++	CheckFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) (int64, error)
++	MarkPending(series any)
++	ObserveOOO(delta int64)
++	BufferIntegerHistogram(series any, t int64, h *histogram.Histogram)
++	BufferFloatHistogram(series any, t int64, fh *histogram.FloatHistogram)
++	NoteTimestamp(t int64)
++	SeriesRef(series any) uint64
++}
++
++func RouteNativeHistogramSample(lane int, backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	if lane == 3 {
++		return appendNativeHistogramSample(backend, ref, lset, t, h, fh)
++	}
++	return osutil.RouteNativeHistogramSample(lane, backend, ref, lset, t, h, fh)
++}
++
++func sanitizeNativeHistogramLabels(lset labels.Labels, invalid error) (labels.Labels, error) {
++	lset = lset.WithoutEmpty()
++	if lset.IsEmpty() {
++		return lset, fmt.Errorf("empty labelset: %w", invalid)
++	}
++	if name, duplicated := lset.HasDuplicateLabelNames(); duplicated {
++		return lset, fmt.Errorf(`label name "%s" is not unique: %w`, name, invalid)
++	}
++	return lset, nil
++}
++
++func prepareNativeHistogramAppend(support nativeHistogramAppender, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) error {
++	if h == nil && fh == nil {
++		return fmt.Errorf("missing native histogram payload")
++	}
++	if !support.NativeHistogramsEnabled() {
++		return storage.ErrNativeHistogramsDisabled
++	}
++	oooTimeWindow := support.OOOTimeWindow()
++	minValidTime := support.MinValidTime()
++	if (oooTimeWindow == 0 || !support.OOONativeHistogramsEnabled()) && t < minValidTime {
++		support.CountOutOfBound()
++		return storage.ErrOutOfBounds
++	}
++	if h != nil {
++		if err := h.Validate(); err != nil {
++			return err
++		}
++	}
++	if fh != nil {
++		if err := fh.Validate(); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func resolveNativeHistogramSeries(support nativeHistogramAppender, ref uint64, lset labels.Labels, h *histogram.Histogram, fh *histogram.FloatHistogram) (any, bool, labels.Labels, error) {
++	series := support.SeriesByRef(ref)
++	if series != nil {
++		return series, false, lset, nil
++	}
++
++	cleaned, err := sanitizeNativeHistogramLabels(lset, support.InvalidSampleError())
++	if err != nil {
++		return nil, false, lset, err
++	}
++	lset = cleaned
++
++	series, created, err := support.CreateSeries(lset)
++	if err != nil {
++		return nil, false, lset, err
++	}
++	if series == nil {
++		return nil, false, lset, fmt.Errorf("failed to resolve histogram series")
++	}
++	if created {
++		switch {
++		case h != nil && h.UsesCustomBuckets():
++			support.PrimeIntegerHistogram(series)
++		case h != nil:
++			support.PrimeIntegerHistogram(series)
++		case fh != nil && fh.UsesCustomBuckets():
++			support.PrimeFloatHistogram(series)
++		case fh != nil:
++			support.PrimeFloatHistogram(series)
++		}
++		support.RememberSeries(series, lset)
++	}
++	return series, created, lset, nil
++}
++
++func appendNativeHistogramSample(backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	support, ok := backend.(nativeHistogramAppender)
++	if !ok {
++		return 0, fmt.Errorf("histogram append backend is unavailable")
++	}
++	if err := prepareNativeHistogramAppend(support, t, h, fh); err != nil {
++		return 0, err
++	}
++
++	series, _, lset, err := resolveNativeHistogramSeries(support, ref, lset, h, fh)
++	if err != nil {
++		return 0, err
++	}
++
++	switch {
++	case h != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckIntegerHistogram(series, t, h)
++		if err != nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferIntegerHistogram(series, t, h)
++	case fh != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckFloatHistogram(series, t, fh)
++		if err == nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferFloatHistogram(series, t, fh)
++	}
++
++	support.NoteTimestamp(t)
++	return support.SeriesRef(series), nil
++}
+diff --git a/util/stats/timer.go b/util/stats/timer.go
+index eca0fcccb..2088eec2c 100644
+--- a/util/stats/timer.go
++++ b/util/stats/timer.go
+@@ -15,7 +15,11 @@ package stats
+ 
+ import (
+ 	"bytes"
++	"errors"
+ 	"fmt"
++	"github.com/prometheus/prometheus/model/histogram"
++	"github.com/prometheus/prometheus/model/labels"
++	"github.com/prometheus/prometheus/storage"
+ 	"slices"
+ 	"time"
+ )
+@@ -91,3 +95,170 @@ func (t *TimerGroup) String() string {
+ 	}
+ 	return result.String()
+ }
++
++type nativeHistogramAppender interface {
++	NativeHistogramsEnabled() bool
++	OOOTimeWindow() int64
++	MinValidTime() int64
++	OOONativeHistogramsEnabled() bool
++	CountOutOfBound()
++	CountOutOfOrder()
++	CountTooOld()
++	InvalidSampleError() error
++	SeriesByRef(ref uint64) any
++	CreateSeries(lset labels.Labels) (any, bool, error)
++	RememberSeries(series any, lset labels.Labels)
++	PrimeIntegerHistogram(series any)
++	PrimeFloatHistogram(series any)
++	LockSeries(series any)
++	UnlockSeries(series any)
++	CheckIntegerHistogram(series any, t int64, h *histogram.Histogram) (int64, error)
++	CheckFloatHistogram(series any, t int64, fh *histogram.FloatHistogram) (int64, error)
++	MarkPending(series any)
++	ObserveOOO(delta int64)
++	BufferIntegerHistogram(series any, t int64, h *histogram.Histogram)
++	BufferFloatHistogram(series any, t int64, fh *histogram.FloatHistogram)
++	NoteTimestamp(t int64)
++	SeriesRef(series any) uint64
++}
++
++func RouteNativeHistogramSample(lane int, backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	return appendNativeHistogramSample(backend, ref, lset, t, h, fh)
++}
++
++func sanitizeNativeHistogramLabels(lset labels.Labels, invalid error) (labels.Labels, error) {
++	lset = lset.WithoutEmpty()
++	if lset.IsEmpty() {
++		return lset, fmt.Errorf("empty labelset: %w", invalid)
++	}
++	if name, duplicated := lset.HasDuplicateLabelNames(); duplicated {
++		return lset, fmt.Errorf(`label name "%s" is not unique: %w`, name, invalid)
++	}
++	return lset, nil
++}
++
++func prepareNativeHistogramAppend(support nativeHistogramAppender, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) error {
++	if h == nil && fh == nil {
++		return fmt.Errorf("missing native histogram payload")
++	}
++	if !support.NativeHistogramsEnabled() {
++		return storage.ErrNativeHistogramsDisabled
++	}
++	oooTimeWindow := support.OOOTimeWindow()
++	minValidTime := support.MinValidTime()
++	if (oooTimeWindow == 0 || !support.OOONativeHistogramsEnabled()) && t < minValidTime {
++		support.CountOutOfBound()
++		return storage.ErrOutOfBounds
++	}
++	if h != nil {
++		if err := h.Validate(); err != nil {
++			return err
++		}
++	}
++	if fh != nil {
++		if err := fh.Validate(); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func resolveNativeHistogramSeries(support nativeHistogramAppender, ref uint64, lset labels.Labels, h *histogram.Histogram, fh *histogram.FloatHistogram) (any, bool, labels.Labels, error) {
++	series := support.SeriesByRef(ref)
++	if series != nil {
++		return series, false, lset, nil
++	}
++
++	cleaned, err := sanitizeNativeHistogramLabels(lset, support.InvalidSampleError())
++	if err != nil {
++		return nil, false, lset, err
++	}
++	lset = cleaned
++
++	series, created, err := support.CreateSeries(lset)
++	if err != nil {
++		return nil, false, lset, err
++	}
++	if series == nil {
++		return nil, false, lset, fmt.Errorf("failed to resolve histogram series")
++	}
++	if created {
++		switch {
++		case h != nil && h.UsesCustomBuckets():
++			support.PrimeIntegerHistogram(series)
++		case h != nil:
++			support.PrimeIntegerHistogram(series)
++		case fh != nil && fh.UsesCustomBuckets():
++			support.PrimeFloatHistogram(series)
++		case fh != nil:
++			support.PrimeFloatHistogram(series)
++		}
++		support.RememberSeries(series, lset)
++	}
++	return series, created, lset, nil
++}
++
++func appendNativeHistogramSample(backend any, ref uint64, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (uint64, error) {
++	support, ok := backend.(nativeHistogramAppender)
++	if !ok {
++		return 0, fmt.Errorf("histogram append backend is unavailable")
++	}
++	if err := prepareNativeHistogramAppend(support, t, h, fh); err != nil {
++		return 0, err
++	}
++
++	series, _, lset, err := resolveNativeHistogramSeries(support, ref, lset, h, fh)
++	if err != nil {
++		return 0, err
++	}
++
++	switch {
++	case h != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckIntegerHistogram(series, t, h)
++		if err != nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferIntegerHistogram(series, t, h)
++	case fh != nil:
++		support.LockSeries(series)
++		delta, err := support.CheckFloatHistogram(series, t, fh)
++		if err == nil {
++			support.MarkPending(series)
++		}
++		support.UnlockSeries(series)
++		if delta > 0 {
++			support.ObserveOOO(delta)
++		}
++		if err != nil {
++			switch {
++			case errors.Is(err, storage.ErrOutOfOrderSample):
++				fallthrough
++			case errors.Is(err, storage.ErrOOONativeHistogramsDisabled):
++				support.CountOutOfOrder()
++			case errors.Is(err, storage.ErrTooOldSample):
++				support.CountTooOld()
++			}
++			return 0, err
++		}
++		support.BufferFloatHistogram(series, t, fh)
++	}
++
++	support.NoteTimestamp(t)
++	return support.SeriesRef(series), nil
++}

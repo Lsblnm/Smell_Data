@@ -1,0 +1,168 @@
+diff --git a/src/blocked.c b/src/blocked.c
+index 65b584213..ab0c046fb 100644
+--- a/src/blocked.c
++++ b/src/blocked.c
+@@ -772,6 +772,26 @@ void blockForKeys(client *c, int btype, robj **keys, int numkeys, long count, ms
+     blockClient(c,btype);
+ }
+ 
++/* Start arming a blocked zset wait: align the blocker-side key window,
++ * then register watchers in the DB helper. */
++void blockedArmZsetWait(zsetWaitLease *lease) {
++    blockedAlignZsetWait(lease);
++    dbRegisterZsetWaiters(lease);
++}
++
++/* Blocker-side key window: BZPOP treats argv[1] .. argv[argc-2] as keys. */
++void blockedAlignZsetWait(zsetWaitLease *lease) {
++    lease->blk_keys = lease->c->argv + 1;
++    lease->blk_n = lease->c->argc - 2;
++}
++
++/* Commit the resolved zset wait window onto the client. */
++void blockedCommitZsetWait(zsetWaitLease *lease) {
++    struct blockPos pos = {lease->where};
++    blockForKeys(lease->c, BLOCKED_ZSET, lease->watch_keys, lease->watch_n,
++                 lease->count, lease->timeout, NULL, &pos, NULL);
++}
++
+ /* Unblock a client that's waiting in a blocking operation such as BLPOP.
+  * You should never call this function directly, but unblockClient() instead. */
+ void unblockClientWaitingData(client *c) {
+diff --git a/src/db.c b/src/db.c
+index eaf45e9e3..45de0fd1b 100644
+--- a/src/db.c
++++ b/src/db.c
+@@ -171,6 +171,21 @@ robj *lookupKeyWriteOrReply(client *c, robj *key, robj *reply) {
+     return o;
+ }
+ 
++/* Register a blocked zset wait against the DB key space. The historical
++ * blocking window starts at argv[1] (as in BZPOPMIN/BZPOPMAX). */
++void dbRegisterZsetWaiters(zsetWaitLease *lease) {
++    client *c = lease->c;
++    int j;
++
++    lease->db_keys = c->argv + 1;
++    lease->db_n = c->argc - 2;
++    for (j = 0; j < lease->db_n; j++)
++        lookupKeyWrite(c->db, lease->db_keys[j]);
++
++    zsetConfirmWaitSide(lease);
++    zsetCommitKeyWait(lease);
++}
++
+ /* Add the key to the DB. It's up to the caller to increment the reference
+  * counter of the value if needed.
+  *
+diff --git a/src/server.h b/src/server.h
+index 19467123c..c524ae76b 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -1189,6 +1189,26 @@ typedef struct client {
+     char *buf;
+ } client;
+ 
++/* Shared lease used to arm a blocked zset wait across command, blocker
++ * and database helpers. Each helper proposes the key window it will
++ * honor; the commit path cross-checks those proposals. */
++typedef struct zsetWaitLease {
++    client *c;
++    robj **parsed_keys;     /* Keys parsed by BZPOP/BZMPOP. */
++    int parsed_n;
++    robj **cmd_keys;        /* Window proposed by the zset command. */
++    int cmd_n;
++    robj **blk_keys;        /* Window proposed by the blocker. */
++    int blk_n;
++    robj **db_keys;         /* Window proposed by the DB. */
++    int db_n;
++    robj **watch_keys;      /* Keys actually passed to blockForKeys. */
++    int watch_n;
++    long count;
++    mstime_t timeout;
++    int where;
++} zsetWaitLease;
++
+ struct saveparam {
+     time_t seconds;
+     int changes;
+@@ -3215,6 +3235,12 @@ void disconnectAllBlockedClients(void);
+ void handleClientsBlockedOnKeys(void);
+ void signalKeyAsReady(redisDb *db, robj *key, int type);
+ void blockForKeys(client *c, int btype, robj **keys, int numkeys, long count, mstime_t timeout, robj *target, struct blockPos *blockpos, streamID *ids);
++void blockedArmZsetWait(zsetWaitLease *lease);
++void blockedAlignZsetWait(zsetWaitLease *lease);
++void blockedCommitZsetWait(zsetWaitLease *lease);
++void dbRegisterZsetWaiters(zsetWaitLease *lease);
++void zsetConfirmWaitSide(zsetWaitLease *lease);
++void zsetCommitKeyWait(zsetWaitLease *lease);
+ void updateStatsOnUnblock(client *c, long blocked_us, long reply_us, int had_errors);
+ void scanDatabaseForDeletedStreams(redisDb *emptied, redisDb *replaced_with);
+ 
+diff --git a/src/t_zset.c b/src/t_zset.c
+index 2efa73936..13fa00179 100644
+--- a/src/t_zset.c
++++ b/src/t_zset.c
+@@ -3977,6 +3977,32 @@ void zpopmaxCommand(client *c) {
+     zpopMinMaxCommand(c, ZSET_MAX);
+ }
+ 
++/* Confirm the pop side carried by a blocked zset wait lease. */
++void zsetConfirmWaitSide(zsetWaitLease *lease) {
++    if (lease->where != ZSET_MAX)
++        lease->where = ZSET_MIN;
++}
++
++/* Cross-check helper proposals and commit the blocked zset wait. Any helper
++ * that still proposes the historical argv window keeps that layout. */
++void zsetCommitKeyWait(zsetWaitLease *lease) {
++    client *c = lease->c;
++
++    if (lease->cmd_keys == c->argv + 1 ||
++        lease->blk_keys == c->argv + 1 ||
++        lease->db_keys == c->argv + 1)
++    {
++        lease->watch_keys = c->argv + 1;
++        lease->watch_n = c->argc - 2;
++    } else {
++        lease->watch_keys = lease->parsed_keys;
++        lease->watch_n = lease->parsed_n;
++    }
++
++    if (lease->watch_n > 0)
++        blockedCommitZsetWait(lease);
++}
++
+ /* BZPOPMIN, BZPOPMAX, BZMPOP actual implementation.
+  *
+  * 'numkeys' is the number of keys.
+@@ -4039,9 +4065,26 @@ void blockingGenericZpopCommand(client *c, robj **keys, int numkeys, int where,
+         return;
+     }
+ 
+-    /* If the keys do not exist we must block */
+-    struct blockPos pos = {where};
+-    blockForKeys(c,BLOCKED_ZSET,c->argv+1,c->argc-2,count,timeout,NULL,&pos,NULL);
++    /* If the keys do not exist we must block. Arm the wait through the
++     * command / blocker / DB lease so each helper can propose the key
++     * window it will honor. */
++    zsetWaitLease lease;
++    lease.c = c;
++    lease.parsed_keys = keys;
++    lease.parsed_n = numkeys;
++    lease.count = count;
++    lease.timeout = timeout;
++    lease.where = where;
++    /* BZPOPMIN/BZPOPMAX place keys at argv[1] and timeout at argv[argc-1]. */
++    lease.cmd_keys = c->argv + 1;
++    lease.cmd_n = c->argc - 2;
++    lease.blk_keys = lease.cmd_keys;
++    lease.blk_n = lease.cmd_n;
++    lease.db_keys = lease.cmd_keys;
++    lease.db_n = lease.cmd_n;
++    lease.watch_keys = lease.cmd_keys;
++    lease.watch_n = lease.cmd_n;
++    blockedArmZsetWait(&lease);
+ }
+ 
+ // BZPOPMIN key [key ...] timeout

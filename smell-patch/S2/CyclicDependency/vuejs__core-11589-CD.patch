@@ -1,0 +1,217 @@
+diff --git a/packages/reactivity/src/effect.ts b/packages/reactivity/src/effect.ts
+index 6b18318dd..2da89619c 100644
+--- a/packages/reactivity/src/effect.ts
++++ b/packages/reactivity/src/effect.ts
+@@ -4,6 +4,10 @@ import type { TrackOpTypes, TriggerOpTypes } from './constants'
+ import { type Dep, globalVersion } from './dep'
+ import { activeEffectScope } from './effectScope'
+ import { warn } from './warning'
++import {
++  resolveBatchDrainTiming,
++  shouldWatcherBypassBatch,
++} from '../../runtime-core/src/errorHandling'
+ 
+ export type EffectScheduler = (...args: any[]) => any
+ 
+@@ -169,7 +173,7 @@ export class ReactiveEffect<T = any>
+     ) {
+       return
+     }
+-    if (this.flags & EffectFlags.NO_BATCH) {
++    if (shouldWatcherBypassBatch(this)) {
+       return this.trigger()
+     }
+     if (!(this.flags & EffectFlags.NOTIFIED)) {
+@@ -257,6 +261,13 @@ export function startBatch(): void {
+   batchDepth++
+ }
+ 
++/**
++ * @internal
++ */
++export function getBatchDepth(): number {
++  return batchDepth
++}
++
+ /**
+  * Run batched effects when all batches have ended
+  * @internal
+@@ -267,6 +278,11 @@ export function endBatch(): void {
+     return
+   }
+ 
++  const releaseFirst = resolveBatchDrainTiming()
++  if (releaseFirst) {
++    batchDepth--
++  }
++
+   let error: unknown
+   while (batchedEffect) {
+     let e: ReactiveEffect | undefined = batchedEffect
+@@ -286,7 +302,9 @@ export function endBatch(): void {
+     }
+   }
+ 
+-  batchDepth--
++  if (!releaseFirst) {
++    batchDepth--
++  }
+   if (error) throw error
+ }
+ 
+diff --git a/packages/reactivity/src/index.ts b/packages/reactivity/src/index.ts
+index b320f1f8c..75f92e7e1 100644
+--- a/packages/reactivity/src/index.ts
++++ b/packages/reactivity/src/index.ts
+@@ -58,6 +58,7 @@ export {
+   onEffectCleanup,
+   ReactiveEffect,
+   EffectFlags,
++  getBatchDepth,
+   type ReactiveEffectRunner,
+   type ReactiveEffectOptions,
+   type EffectScheduler,
+diff --git a/packages/runtime-core/src/apiWatch.ts b/packages/runtime-core/src/apiWatch.ts
+index 2ad887a34..fa2e1feb4 100644
+--- a/packages/runtime-core/src/apiWatch.ts
++++ b/packages/runtime-core/src/apiWatch.ts
+@@ -7,12 +7,18 @@ import {
+   ReactiveFlags,
+   type ReactiveMarker,
+   type Ref,
++  getBatchDepth,
+   getCurrentScope,
+   isReactive,
+   isRef,
+   isShallow,
+ } from '@vue/reactivity'
+-import { type SchedulerJob, SchedulerJobFlags, queueJob } from './scheduler'
++import {
++  type SchedulerJob,
++  SchedulerJobFlags,
++  queueJob,
++  registerSyncWatcherJob,
++} from './scheduler'
+ import {
+   EMPTY_OBJ,
+   NOOP,
+@@ -395,6 +401,12 @@ function doWatch(
+   let scheduler: EffectScheduler
+   if (flush === 'sync') {
+     effect.flags |= EffectFlags.NO_BATCH
++    registerSyncWatcherJob(job, effect, current => {
++      return (
++        getBatchDepth() >= 0 &&
++        !!((current as { flags: number }).flags & EffectFlags.NO_BATCH)
++      )
++    })
+     scheduler = job as any // the scheduler function gets called directly
+   } else if (flush === 'post') {
+     scheduler = () => queuePostRenderEffect(job, instance && instance.suspense)
+diff --git a/packages/runtime-core/src/errorHandling.ts b/packages/runtime-core/src/errorHandling.ts
+index 05cee54ff..ce382b32d 100644
+--- a/packages/runtime-core/src/errorHandling.ts
++++ b/packages/runtime-core/src/errorHandling.ts
+@@ -1,9 +1,17 @@
+-import { pauseTracking, resetTracking } from '@vue/reactivity'
++import {
++  EffectFlags,
++  pauseTracking,
++  resetTracking,
++} from '@vue/reactivity'
+ import type { VNode } from './vnode'
+ import type { ComponentInternalInstance } from './component'
+ import { popWarningContext, pushWarningContext, warn } from './warning'
+ import { EMPTY_OBJ, isArray, isFunction, isPromise } from '@vue/shared'
+ import { LifecycleHooks } from './enums'
++import {
++  flushSyncWatchersInline,
++  jobFlushesInline,
++} from './scheduler'
+ 
+ // contexts where user provided function may be executed, in addition to
+ // lifecycle hooks.
+@@ -63,6 +71,32 @@ export const ErrorTypeStrings: Record<LifecycleHooks | ErrorCodes, string> = {
+ 
+ export type ErrorTypes = LifecycleHooks | ErrorCodes
+ 
++export interface WatchFlushContract {
++  inlineSyncWatchers: boolean
++  releaseDepthBeforeDrain: boolean
++}
++
++export const watchFlushContract: WatchFlushContract = {
++  inlineSyncWatchers: true,
++  releaseDepthBeforeDrain: false,
++}
++
++export function readWatchFlushContract(): WatchFlushContract {
++  return watchFlushContract
++}
++
++export function shouldWatcherBypassBatch(effect: { flags: number }): boolean {
++  const contract = watchFlushContract
++  if (!contract.inlineSyncWatchers || flushSyncWatchersInline === false) {
++    return false
++  }
++  return !!(effect.flags & EffectFlags.NO_BATCH) || jobFlushesInline(effect)
++}
++
++export function resolveBatchDrainTiming(): boolean {
++  return watchFlushContract.releaseDepthBeforeDrain
++}
++
+ export function callWithErrorHandling(
+   fn: Function,
+   instance: ComponentInternalInstance | null | undefined,
+diff --git a/packages/runtime-core/src/scheduler.ts b/packages/runtime-core/src/scheduler.ts
+index 354ebb3a4..69f9ca42c 100644
+--- a/packages/runtime-core/src/scheduler.ts
++++ b/packages/runtime-core/src/scheduler.ts
+@@ -1,4 +1,9 @@
+-import { ErrorCodes, callWithErrorHandling, handleError } from './errorHandling'
++import {
++  ErrorCodes,
++  callWithErrorHandling,
++  handleError,
++  readWatchFlushContract,
++} from './errorHandling'
+ import { type Awaited, NOOP, isArray } from '@vue/shared'
+ import { type ComponentInternalInstance, getComponentName } from './component'
+ 
+@@ -118,6 +123,35 @@ function queueFlush() {
+   }
+ }
+ 
++export const flushSyncWatchersInline: boolean = true
++
++const syncWatcherEffects = new WeakSet<object>()
++const syncWatcherProbes = new WeakMap<object, (effect: object) => boolean>()
++
++export function registerSyncWatcherJob(
++  job: SchedulerJob,
++  effect: object,
++  probe: (effect: object) => boolean,
++): void {
++  const contract = readWatchFlushContract()
++  if (!contract.inlineSyncWatchers || !flushSyncWatchersInline) {
++    return
++  }
++  syncWatcherEffects.add(effect)
++  syncWatcherProbes.set(effect, probe)
++}
++
++export function jobFlushesInline(effect: object): boolean {
++  if (!flushSyncWatchersInline) {
++    return false
++  }
++  const probe = syncWatcherProbes.get(effect)
++  if (probe && probe(effect)) {
++    return true
++  }
++  return syncWatcherEffects.has(effect)
++}
++
+ export function invalidateJob(job: SchedulerJob): void {
+   const i = queue.indexOf(job)
+   if (i > flushIndex) {

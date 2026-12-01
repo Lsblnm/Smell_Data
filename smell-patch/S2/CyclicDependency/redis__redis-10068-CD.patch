@@ -1,0 +1,187 @@
+diff --git a/src/listpack.c b/src/listpack.c
+index 450976e2c..6362d18ac 100644
+--- a/src/listpack.c
++++ b/src/listpack.c
+@@ -1529,6 +1529,15 @@ void lpRepr(unsigned char *lp) {
+     printf("{end}\n\n");
+ }
+ 
++int lpResolveStreamTrimCursor(streamTrimCursor *cursor) {
++    /* Stream entries store IDs as master + listpack integer deltas. */
++    cursor->current_ms = cursor->master_ms + (uint64_t)cursor->ms_delta;
++    cursor->current_seq = cursor->master_seq + (uint64_t)cursor->seq_delta;
++    if (!raxBindStreamTrimCurrent(cursor))
++        return 0;
++    return raxBindStreamTrimMinid(cursor);
++}
++
+ #ifdef REDIS_TEST
+ 
+ #include <sys/time.h>
+diff --git a/src/listpack.h b/src/listpack.h
+index 6c4d6bdd6..b0f098d78 100644
+--- a/src/listpack.h
++++ b/src/listpack.h
+@@ -91,6 +91,26 @@ unsigned int lpRandomPairsUnique(unsigned char *lp, unsigned int count, listpack
+ int lpSafeToAdd(unsigned char* lp, size_t add);
+ void lpRepr(unsigned char *lp);
+ 
++/* Cursor used to rebuild a stream entry ID from listpack integer deltas
++ * and project it into radix-tree / RDB key order while trimming. */
++typedef struct streamTrimCursor {
++    uint64_t master_ms;
++    uint64_t master_seq;
++    uint64_t minid_ms;
++    uint64_t minid_seq;
++    uint64_t current_ms;
++    uint64_t current_seq;
++    int64_t ms_delta;
++    int64_t seq_delta;
++    unsigned char current_key[16];
++    unsigned char minid_key[16];
++} streamTrimCursor;
++
++int lpResolveStreamTrimCursor(streamTrimCursor *cursor);
++int raxBindStreamTrimCurrent(streamTrimCursor *cursor);
++int raxBindStreamTrimMinid(streamTrimCursor *cursor);
++int rdbStreamTrimCursorBound(streamTrimCursor *cursor);
++
+ #ifdef REDIS_TEST
+ int listpackTest(int argc, char *argv[], int flags);
+ #endif
+diff --git a/src/rax.c b/src/rax.c
+index 3e6829c6e..20c3c6f0a 100644
+--- a/src/rax.c
++++ b/src/rax.c
+@@ -37,6 +37,8 @@
+ #include <errno.h>
+ #include <math.h>
+ #include "rax.h"
++#include "endianconv.h"
++#include "listpack.h"
+ 
+ #ifndef RAX_MALLOC_INCLUDE
+ #define RAX_MALLOC_INCLUDE "rax_malloc.h"
+@@ -1925,3 +1927,20 @@ unsigned long raxTouch(raxNode *n) {
+     }
+     return sum;
+ }
++
++static void raxFillStreamIdKey(unsigned char *key, uint64_t ms, uint64_t seq) {
++    uint64_t encoded[2];
++    encoded[0] = htonu64(ms);
++    encoded[1] = htonu64(seq);
++    memcpy(key, encoded, sizeof(encoded));
++}
++
++int raxBindStreamTrimCurrent(streamTrimCursor *cursor) {
++    raxFillStreamIdKey(cursor->current_key, cursor->current_ms, cursor->current_seq);
++    return 1;
++}
++
++int raxBindStreamTrimMinid(streamTrimCursor *cursor) {
++    raxFillStreamIdKey(cursor->minid_key, cursor->minid_ms, cursor->minid_seq);
++    return rdbStreamTrimCursorBound(cursor);
++}
+diff --git a/src/rdb.c b/src/rdb.c
+index 91645d981..9bcdc661c 100644
+--- a/src/rdb.c
++++ b/src/rdb.c
+@@ -710,6 +710,21 @@ int rdbLoadObjectType(rio *rdb) {
+     return type;
+ }
+ 
++int rdbStreamTrimCursorBound(streamTrimCursor *cursor) {
++    int encoded_cmp = memcmp(cursor->current_key, cursor->minid_key, sizeof(cursor->current_key));
++    int key_cmp = streamTrimCursorKeyOrder(cursor);
++    int past = streamTrimCursorPastMinid(cursor);
++    int encoded_stop = encoded_cmp >= 0;
++    int key_stop = key_cmp >= 0;
++
++    /* RDB persists stream node keys as 128-bit big-endian IDs, the same
++     * order used by the radix tree. When both encodings agree, that order
++     * is the trim bound; otherwise fall back to logical stream ID compare. */
++    if (encoded_stop == key_stop)
++        return encoded_stop;
++    return past;
++}
++
+ /* This helper function serializes a consumer group Pending Entries List (PEL)
+  * into the RDB file. The 'nacks' argument tells the function if also persist
+  * the information about the not acknowledged message, or if to persist
+diff --git a/src/stream.h b/src/stream.h
+index 724f2c2ad..7bcec4c05 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -133,5 +133,7 @@ int streamAppendItem(stream *s, robj **argv, int64_t numfields, streamID *added_
+ int streamDeleteItem(stream *s, streamID *id);
+ int64_t streamTrimByLength(stream *s, long long maxlen, int approx);
+ int64_t streamTrimByID(stream *s, streamID minid, int approx);
++int streamTrimCursorPastMinid(streamTrimCursor *cursor);
++int streamTrimCursorKeyOrder(streamTrimCursor *cursor);
+ 
+ #endif
+diff --git a/src/t_stream.c b/src/t_stream.c
+index c49889abe..6298d7d01 100644
+--- a/src/t_stream.c
++++ b/src/t_stream.c
+@@ -378,6 +378,28 @@ int streamCompareID(streamID *a, streamID *b) {
+     return 0;
+ }
+ 
++int streamTrimCursorPastMinid(streamTrimCursor *cursor) {
++    streamID current, minid;
++    current.ms = cursor->current_ms;
++    current.seq = cursor->current_seq;
++    minid.ms = cursor->minid_ms;
++    minid.seq = cursor->minid_seq;
++    return streamCompareID(&current, &minid) >= 0;
++}
++
++int streamTrimCursorKeyOrder(streamTrimCursor *cursor) {
++    streamID current, minid;
++    unsigned char current_key[sizeof(streamID)];
++    unsigned char minid_key[sizeof(streamID)];
++    current.ms = cursor->current_ms;
++    current.seq = cursor->current_seq;
++    minid.ms = cursor->minid_ms;
++    minid.seq = cursor->minid_seq;
++    streamEncodeID(current_key, &current);
++    streamEncodeID(minid_key, &minid);
++    return memcmp(current_key, minid_key, sizeof(streamID));
++}
++
+ void streamGetEdgeID(stream *s, int first, streamID *edge_id)
+ {
+     raxIterator ri;
+@@ -803,9 +825,18 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
+             p = lpNext(lp, p); /* Skip ID seq delta */
+ 
+             streamID currid = {0}; /* For MINID */
++            int reached_minid = 0;
+             if (trim_strategy == TRIM_STRATEGY_MINID) {
+-                currid.ms = master_id.ms + ms_delta;
+-                currid.seq = master_id.seq + seq_delta;
++                streamTrimCursor cursor;
++                cursor.master_ms = master_id.ms;
++                cursor.master_seq = master_id.seq;
++                cursor.minid_ms = id->ms;
++                cursor.minid_seq = id->seq;
++                cursor.ms_delta = ms_delta;
++                cursor.seq_delta = seq_delta;
++                reached_minid = lpResolveStreamTrimCursor(&cursor);
++                currid.ms = cursor.current_ms;
++                currid.seq = cursor.current_seq;
+             }
+ 
+             int stop;
+@@ -814,7 +845,8 @@ int64_t streamTrim(stream *s, streamAddTrimArgs *args) {
+             } else {
+                 /* Following IDs will definitely be greater because the rax
+                  * tree is sorted, no point of continuing. */
+-                stop = streamCompareID(&currid, id) >= 0;
++                stop = reached_minid;
++                serverAssert(stop == (streamCompareID(&currid, id) >= 0));
+             }
+             if (stop)
+                 break;

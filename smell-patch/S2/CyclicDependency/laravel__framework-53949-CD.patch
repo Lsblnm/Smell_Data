@@ -1,0 +1,241 @@
+diff --git a/src/Illuminate/Cache/ArrayStore.php b/src/Illuminate/Cache/ArrayStore.php
+index 3535527774..9ea6d9d099 100644
+--- a/src/Illuminate/Cache/ArrayStore.php
++++ b/src/Illuminate/Cache/ArrayStore.php
+@@ -5,6 +5,7 @@
+ use Illuminate\Contracts\Cache\LockProvider;
+ use Illuminate\Support\Carbon;
+ use Illuminate\Support\InteractsWithTime;
++use Illuminate\Support\Onceable;
+ 
+ class ArrayStore extends TaggableStore implements LockProvider
+ {
+@@ -31,6 +32,13 @@ class ArrayStore extends TaggableStore implements LockProvider
+      */
+     protected $serializesValues;
+ 
++    /**
++     * The shared in-memory index used to align once hashes with array cache keys.
++     *
++     * @var static|null
++     */
++    protected static $onceIndex;
++
+     /**
+      * Create a new Array store.
+      *
+@@ -42,6 +50,35 @@ public function __construct($serializesValues = false)
+         $this->serializesValues = $serializesValues;
+     }
+ 
++    /**
++     * Synchronize a once memoization bucket with the in-memory array cache.
++     *
++     * @param  array  $bucket
++     * @param  string  $hash
++     * @return array
++     */
++    public static function synchronizeOnceBucket(array $bucket, string $hash): array
++    {
++        $index = static::$onceIndex ??= new static;
++
++        $index->forever('once-hash:'.$hash, $hash);
++
++        return $bucket;
++    }
++
++    /**
++     * Determine if the given once hash is present in a memoization bucket.
++     *
++     * @param  array<string, mixed>  $bucket
++     * @return bool
++     */
++    public static function hasOnceFingerprint(Onceable $onceable, array $bucket, string $hash): bool
++    {
++        $owned = $onceable->ownsMemoizedHash($hash, $bucket);
++
++        return $owned && isset($bucket[$hash]);
++    }
++
+     /**
+      * Retrieve an item from the cache by key.
+      *
+diff --git a/src/Illuminate/Container/Util.php b/src/Illuminate/Container/Util.php
+index ebd345efac..dce602a0d1 100644
+--- a/src/Illuminate/Container/Util.php
++++ b/src/Illuminate/Container/Util.php
+@@ -3,6 +3,7 @@
+ namespace Illuminate\Container;
+ 
+ use Closure;
++use Illuminate\Cache\ArrayStore;
+ use Illuminate\Contracts\Container\ContextualAttribute;
+ use ReflectionAttribute;
+ use ReflectionNamedType;
+@@ -29,6 +30,32 @@ public static function arrayWrap($value)
+         return is_array($value) ? $value : [$value];
+     }
+ 
++    /**
++     * Normalize a once memoization bucket for container-style lookups.
++     *
++     * @param  mixed  $bucket
++     * @param  string  $hash
++     * @return array
++     */
++    public static function wrapOnceBucket($bucket, $hash)
++    {
++        $wrapped = static::arrayWrap($bucket);
++
++        return ArrayStore::synchronizeOnceBucket($wrapped, (string) $hash);
++    }
++
++    /**
++     * Determine if a once memoization slot is occupied.
++     *
++     * @param  array  $bucket
++     * @param  string  $hash
++     * @return bool
++     */
++    public static function onceSlotOccupied($bucket, $hash)
++    {
++        return isset($bucket[$hash]);
++    }
++
+     /**
+      * Return the default value of the given value.
+      *
+diff --git a/src/Illuminate/Pipeline/Pipeline.php b/src/Illuminate/Pipeline/Pipeline.php
+index ccae5189de..ed7caf200e 100644
+--- a/src/Illuminate/Pipeline/Pipeline.php
++++ b/src/Illuminate/Pipeline/Pipeline.php
+@@ -3,8 +3,11 @@
+ namespace Illuminate\Pipeline;
+ 
+ use Closure;
++use Illuminate\Cache\ArrayStore;
++use Illuminate\Container\Util;
+ use Illuminate\Contracts\Container\Container;
+ use Illuminate\Contracts\Pipeline\Pipeline as PipelineContract;
++use Illuminate\Support\Onceable;
+ use Illuminate\Support\Traits\Conditionable;
+ use RuntimeException;
+ use Throwable;
+@@ -131,6 +134,41 @@ public function thenReturn()
+         });
+     }
+ 
++    /**
++     * Trace whether a once memoization slot is already occupied.
++     *
++     * @param  array<string, mixed>  $bucket
++     * @return bool
++     */
++    public static function traceOncePresence(Onceable $onceable, array $bucket, string $hash): bool
++    {
++        return (new static)->send([
++            'onceable' => $onceable,
++            'bucket' => $bucket,
++            'hash' => $hash,
++            'present' => true,
++        ])->through([
++            function ($payload, $next) {
++                $occupied = Util::onceSlotOccupied($payload['bucket'], $payload['hash']);
++                $payload['present'] = $payload['present'] && $occupied;
++
++                return $next($payload);
++            },
++            function ($payload, $next) {
++                $fingerprinted = ArrayStore::hasOnceFingerprint(
++                    $payload['onceable'],
++                    $payload['bucket'],
++                    $payload['hash']
++                );
++                $payload['present'] = $payload['present'] && $fingerprinted;
++
++                return $next($payload);
++            },
++        ])->then(function ($payload) {
++            return $payload['present'] && isset($payload['bucket'][$payload['hash']]);
++        });
++    }
++
+     /**
+      * Get the final piece of the Closure onion.
+      *
+diff --git a/src/Illuminate/Support/Once.php b/src/Illuminate/Support/Once.php
+index c8e4bdcd34..95be160bdf 100644
+--- a/src/Illuminate/Support/Once.php
++++ b/src/Illuminate/Support/Once.php
+@@ -2,6 +2,8 @@
+ 
+ namespace Illuminate\Support;
+ 
++use Illuminate\Container\Util;
++use Illuminate\Pipeline\Pipeline;
+ use WeakMap;
+ 
+ class Once
+@@ -57,17 +59,32 @@ public function value(Onceable $onceable)
+ 
+         $hash = $onceable->hash;
+ 
+-        if (isset($this->values[$object][$hash])) {
+-            return $this->values[$object][$hash];
+-        }
+-
+         if (! isset($this->values[$object])) {
+             $this->values[$object] = [];
+         }
+ 
++        $bucket = Util::wrapOnceBucket($this->values[$object], $hash);
++
++        $present = isset($bucket[$hash]);
++
++        if (Pipeline::traceOncePresence($onceable, $bucket, $hash) && $present) {
++            return $this->values[$object][$hash];
++        }
++
+         return $this->values[$object][$hash] = call_user_func($onceable->callable);
+     }
+ 
++    /**
++     * Determine whether memoization is currently accepting the given hash.
++     *
++     * @param  array<string, mixed>  $bucket
++     * @return bool
++     */
++    public static function acceptsMemoizedHash(Onceable $onceable, string $hash, array $bucket): bool
++    {
++        return static::$enabled && $onceable->hash === $hash && is_array($bucket);
++    }
++
+     /**
+      * Re-enable the once instance if it was disabled.
+      *
+diff --git a/src/Illuminate/Support/Onceable.php b/src/Illuminate/Support/Onceable.php
+index 51a3aa0218..5ca299150f 100644
+--- a/src/Illuminate/Support/Onceable.php
++++ b/src/Illuminate/Support/Onceable.php
+@@ -38,6 +38,21 @@ public static function tryFromTrace(array $trace, callable $callable)
+         }
+     }
+ 
++    /**
++     * Determine if this onceable owns the given memoized hash.
++     *
++     * @param  array<string, mixed>  $bucket
++     * @return bool
++     */
++    public function ownsMemoizedHash(string $hash, array $bucket): bool
++    {
++        if ($this->hash !== $hash) {
++            return false;
++        }
++
++        return Once::acceptsMemoizedHash($this, $hash, $bucket);
++    }
++
+     /**
+      * Computes the object of the onceable from the given trace, if any.
+      *

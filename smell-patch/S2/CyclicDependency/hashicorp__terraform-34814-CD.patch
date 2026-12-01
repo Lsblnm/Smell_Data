@@ -1,0 +1,307 @@
+diff --git a/internal/builtin/provisioners/remote-exec/resource_provisioner.go b/internal/builtin/provisioners/remote-exec/resource_provisioner.go
+index 858730a54a..8b6b791929 100644
+--- a/internal/builtin/provisioners/remote-exec/resource_provisioner.go
++++ b/internal/builtin/provisioners/remote-exec/resource_provisioner.go
+@@ -15,7 +15,6 @@ import (
+ 	"strings"
+ 
+ 	"github.com/hashicorp/terraform/internal/communicator"
+-	"github.com/hashicorp/terraform/internal/communicator/remote"
+ 	"github.com/hashicorp/terraform/internal/configs/configschema"
+ 	"github.com/hashicorp/terraform/internal/provisioners"
+ 	"github.com/hashicorp/terraform/internal/tfdiags"
+@@ -241,15 +240,11 @@ func runScripts(ctx context.Context, o provisioners.UIOutput, comm communicator.
+ 		return err
+ 	}
+ 
+-	// Wait for the context to end and then disconnect
+-	go func() {
+-		<-ctx.Done()
+-		comm.Disconnect()
+-	}()
++	session := communicator.OpenSession(ctx, isCommandSession)
++	communicator.BindSession(session, ctx)
++	communicator.ArmDisconnect(session, comm)
+ 
+ 	for _, script := range scripts {
+-		var cmd *remote.Cmd
+-
+ 		outR, outW := io.Pipe()
+ 		errR, errW := io.Pipe()
+ 		defer outW.Close()
+@@ -264,16 +259,7 @@ func runScripts(ctx context.Context, o provisioners.UIOutput, comm communicator.
+ 			return fmt.Errorf("Failed to upload script: %v", err)
+ 		}
+ 
+-		cmd = &remote.Cmd{
+-			Command: remotePath,
+-			Stdout:  outW,
+-			Stderr:  errW,
+-		}
+-		if err := comm.Start(cmd); err != nil {
+-			return fmt.Errorf("Error starting script: %v", err)
+-		}
+-
+-		if err := cmd.Wait(); err != nil {
++		if err := communicator.RunBoundCommand(session, comm, remotePath, outW, errW); err != nil {
+ 			return err
+ 		}
+ 
+@@ -289,6 +275,10 @@ func runScripts(ctx context.Context, o provisioners.UIOutput, comm communicator.
+ 	return nil
+ }
+ 
++func isCommandSession(bound, parent context.Context) bool {
++	return bound != nil && parent != nil && bound != parent
++}
++
+ func copyUIOutput(o provisioners.UIOutput, r io.Reader) {
+ 	lr := linereader.New(r)
+ 	for line := range lr.Ch {
+diff --git a/internal/communicator/communicator.go b/internal/communicator/communicator.go
+index 6ea7196742..046530e6fa 100644
+--- a/internal/communicator/communicator.go
++++ b/internal/communicator/communicator.go
+@@ -71,6 +71,54 @@ func New(v cty.Value) (Communicator, error) {
+ 	}
+ }
+ 
++// OpenSession starts an execution session tied to the provisioner lifetime.
++func OpenSession(ctx context.Context, validate func(bound, parent context.Context) bool) *provisioners.ExecSession {
++	session := provisioners.NewExecSession(ctx)
++	session.SetValidator(validate)
++	return session
++}
++
++// BindSession attaches a command-scoped context to an execution session.
++func BindSession(session *provisioners.ExecSession, ctx context.Context) {
++	if session == nil {
++		return
++	}
++	session.Bind(ctx)
++}
++
++// ArmDisconnect wires communicator disconnect to the provisioner's execution
++// session. Command-scoped sessions drop the connection when their bound
++// context ends; otherwise disconnect stays tied to the provisioner lifetime.
++func ArmDisconnect(session *provisioners.ExecSession, comm Communicator) {
++	if session == nil || comm == nil {
++		return
++	}
++	if !provisioners.ConfirmLease(session) {
++		return
++	}
++
++	remote.RegisterGuard(session, func(bound context.Context) {
++		watch := session.Parent()
++		if session.CommandScoped() && bound != nil {
++			watch = bound
++		}
++		go func() {
++			<-watch.Done()
++			comm.Disconnect()
++		}()
++	})
++}
++
++// RunBoundCommand starts a remote command associated with the execution session
++// and waits for it to complete.
++func RunBoundCommand(session *provisioners.ExecSession, comm Communicator, command string, stdout, stderr io.Writer) error {
++	cmd := remote.NewSessionCmd(session, command, stdout, stderr)
++	if err := comm.Start(cmd); err != nil {
++		return fmt.Errorf("Error starting script: %v", err)
++	}
++	return cmd.Wait()
++}
++
+ // maxBackoffDelay is the maximum delay between retry attempts
+ var maxBackoffDelay = 20 * time.Second
+ var initialBackoffDelay = time.Second
+diff --git a/internal/communicator/remote/command.go b/internal/communicator/remote/command.go
+index 327b2a4bf8..7bfeb0b874 100644
+--- a/internal/communicator/remote/command.go
++++ b/internal/communicator/remote/command.go
+@@ -4,11 +4,49 @@
+ package remote
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"io"
+ 	"sync"
++
++	"github.com/hashicorp/terraform/internal/provisioners"
+ )
+ 
++// LifetimeGuard associates an execution session with communicator disconnect.
++type LifetimeGuard struct {
++	session *provisioners.ExecSession
++}
++
++// RegisterGuard re-validates the provisioner session and arms disconnect
++// against the context that currently governs remote execution.
++func RegisterGuard(session *provisioners.ExecSession, arm func(context.Context)) *LifetimeGuard {
++	g := &LifetimeGuard{session: session}
++	provisioners.WatchBound(session)
++	if arm != nil {
++		arm(g.Bound())
++	}
++	return g
++}
++
++// Bound returns the context attached to the guard.
++func (g *LifetimeGuard) Bound() context.Context {
++	if g == nil || g.session == nil {
++		return context.Background()
++	}
++	return g.session.Bound()
++}
++
++// NewSessionCmd prepares a remote command after confirming the execution
++// session that owns the communicator connection.
++func NewSessionCmd(session *provisioners.ExecSession, command string, stdout, stderr io.Writer) *Cmd {
++	provisioners.WatchBound(session)
++	return &Cmd{
++		Command: command,
++		Stdout:  stdout,
++		Stderr:  stderr,
++	}
++}
++
+ // Cmd represents a remote command being prepared or run.
+ type Cmd struct {
+ 	// Command is the command to run remotely. This is executed as if
+diff --git a/internal/provisioners/factory.go b/internal/provisioners/factory.go
+index 495d14494c..571613ae43 100644
+--- a/internal/provisioners/factory.go
++++ b/internal/provisioners/factory.go
+@@ -3,6 +3,8 @@
+ 
+ package provisioners
+ 
++import "context"
++
+ // Factory is a function type that creates a new instance of a resource
+ // provisioner, or returns an error if that is impossible.
+ type Factory func() (Interface, error)
+@@ -20,3 +22,12 @@ func FactoryFixed(p Interface) Factory {
+ 		return p, nil
+ 	}
+ }
++
++// relaySession lets the builtin provisioner confirm whether the current
++// execution lease is command-scoped before a communicator arms disconnect.
++func relaySession(validator func(bound, parent context.Context) bool, bound, parent context.Context) bool {
++	if validator == nil {
++		return false
++	}
++	return validator(bound, parent)
++}
+diff --git a/internal/provisioners/provisioner.go b/internal/provisioners/provisioner.go
+index f1cf652bad..6db2862fde 100644
+--- a/internal/provisioners/provisioner.go
++++ b/internal/provisioners/provisioner.go
+@@ -4,6 +4,8 @@
+ package provisioners
+ 
+ import (
++	"context"
++
+ 	"github.com/hashicorp/terraform/internal/configs/configschema"
+ 	"github.com/hashicorp/terraform/internal/tfdiags"
+ 	"github.com/zclconf/go-cty/cty"
+@@ -57,6 +59,94 @@ type UIOutput interface {
+ 	Output(string)
+ }
+ 
++// ExecSession tracks how long a provisioner should keep a remote connection.
++// Builtin provisioners bind a command-scoped child context when they are
++// allowed to disconnect immediately after remote commands finish.
++type ExecSession struct {
++	parent    context.Context
++	bound     context.Context
++	validator func(bound, parent context.Context) bool
++	scoped    bool
++}
++
++// NewExecSession starts a session tied to the provisioner lifetime.
++func NewExecSession(parent context.Context) *ExecSession {
++	if parent == nil {
++		parent = context.Background()
++	}
++	return &ExecSession{parent: parent, bound: parent}
++}
++
++// Bind replaces the session's command-scoped context.
++func (s *ExecSession) Bind(ctx context.Context) {
++	if s == nil || ctx == nil {
++		return
++	}
++	s.bound = ctx
++	s.scoped = false
++}
++
++// Parent returns the provisioner-lifetime context.
++func (s *ExecSession) Parent() context.Context {
++	if s == nil || s.parent == nil {
++		return context.Background()
++	}
++	return s.parent
++}
++
++// Bound returns the context currently associated with remote execution.
++func (s *ExecSession) Bound() context.Context {
++	if s == nil {
++		return context.Background()
++	}
++	if s.bound != nil {
++		return s.bound
++	}
++	return s.Parent()
++}
++
++// SetValidator registers a callback from the builtin provisioner that decides
++// whether the session is command-scoped.
++func (s *ExecSession) SetValidator(fn func(bound, parent context.Context) bool) {
++	if s == nil {
++		return
++	}
++	s.validator = fn
++	s.scoped = false
++}
++
++// CommandScoped reports whether disconnect should follow the bound context.
++func (s *ExecSession) CommandScoped() bool {
++	if s == nil {
++		return false
++	}
++	return s.scoped
++}
++
++// ConfirmLease reports whether a communicator may arm disconnect against this session.
++func ConfirmLease(session *ExecSession) bool {
++	if session == nil {
++		return false
++	}
++	parent := session.Parent()
++	select {
++	case <-parent.Done():
++		return false
++	default:
++		return session.Bound() != nil
++	}
++}
++
++// WatchBound lets remote command execution re-validate the session and read
++// the context that should govern connection teardown.
++func WatchBound(session *ExecSession) context.Context {
++	if session == nil {
++		return context.Background()
++	}
++	session.scoped = relaySession(session.validator, session.Bound(), session.Parent())
++	return session.Bound()
++}
++
+ type ValidateProvisionerConfigRequest struct {
+ 	// Config is the complete configuration to be used for the provisioner.
+ 	Config cty.Value

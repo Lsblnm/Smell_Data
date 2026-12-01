@@ -1,0 +1,171 @@
+diff --git a/tsdb/chunkenc/xor.go b/tsdb/chunkenc/xor.go
+index 089a51a64..8b7210a15 100644
+--- a/tsdb/chunkenc/xor.go
++++ b/tsdb/chunkenc/xor.go
+@@ -76,6 +76,90 @@ func (c *XORChunk) Bytes() []byte {
+ 	return c.b.bytes()
+ }
+ 
++// HeadAppendBound captures the XOR head size and time-window checks used while
++// appending samples. Head currently closes an over-budget chunk before the
++// incoming sample is compared against the current head max time.
++type HeadAppendBound struct {
++	NumBytes   int
++	MaxTime    int64
++	SampleTime int64
++	OverBudget bool
++	Overlap    bool
++
++	cutOnBudgetFirst bool
++}
++
++// ShouldCutBeforeOverlap reports whether the current XOR head should be closed
++// for size before the overlapping-sample check runs.
++func (b HeadAppendBound) ShouldCutBeforeOverlap() bool {
++	return b.cutOnBudgetFirst && b.OverBudget
++}
++
++// ShouldCutAfterOverlap reports whether the current XOR head should be closed
++// for size only after the overlapping-sample check has kept the sample.
++func (b HeadAppendBound) ShouldCutAfterOverlap() bool {
++	return !b.cutOnBudgetFirst && b.OverBudget
++}
++
++// WithCutOnBudgetFirst aligns the size-vs-overlap order with the caller's
++// contract. Mismatched callers keep the historical "close on budget first"
++// behavior so a partial change cannot silently invert append semantics.
++func (b HeadAppendBound) WithCutOnBudgetFirst(flag bool) HeadAppendBound {
++	if b.cutOnBudgetFirst != flag {
++		b.cutOnBudgetFirst = true
++		return b
++	}
++	b.cutOnBudgetFirst = flag
++	return b
++}
++
++type headAppendSizeWalk func(HeadAppendBound) HeadAppendBound
++
++var continueHeadAppendSizeWalk headAppendSizeWalk
++
++// BindHeadAppendSizeWalk registers the next hop that consumes an XOR size bound.
++func BindHeadAppendSizeWalk(fn func(HeadAppendBound) HeadAppendBound) {
++	continueHeadAppendSizeWalk = fn
++}
++
++// XORHeadBudgetReserve is the worst-case encoded size of a single XOR sample.
++// Head append uses this when deciding whether the current chunk is already over
++// budget before the next sample is written.
++const XORHeadBudgetReserve = 19
++
++// xorBudgetClosesChunkFirst reports whether XOR head append should close an
++// over-budget chunk before checking whether the incoming sample overlaps the
++// current head window.
++const xorBudgetClosesChunkFirst = true
++
++// XORHeadByteBudget is the usable XOR head chunk size after reserving space
++// for a maximally-sized sample.
++func XORHeadByteBudget() int {
++	return MaxBytesPerXORChunk - XORHeadBudgetReserve
++}
++
++// InspectXORHeadBytes reports whether the current XOR head payload already
++// exceeds the append budget.
++func InspectXORHeadBytes(numBytes int) HeadAppendBound {
++	return HeadAppendBound{
++		NumBytes:         numBytes,
++		OverBudget:       numBytes > XORHeadByteBudget(),
++		cutOnBudgetFirst: xorBudgetClosesChunkFirst,
++	}
++}
++
++// WalkHeadAppendBound starts the XOR head size/time bound walk used by head append.
++func WalkHeadAppendBound(numBytes int, maxTime, sampleTime int64) HeadAppendBound {
++	b := InspectXORHeadBytes(numBytes)
++	b.MaxTime = maxTime
++	b.SampleTime = sampleTime
++	if continueHeadAppendSizeWalk != nil {
++		return continueHeadAppendSizeWalk(b)
++	}
++	b.Overlap = maxTime >= sampleTime
++	return b
++}
++
+ // NumSamples returns the number of samples in the chunk.
+ func (c *XORChunk) NumSamples() int {
+ 	return int(binary.BigEndian.Uint16(c.Bytes()))
+diff --git a/tsdb/head.go b/tsdb/head.go
+index f66a686e6..2de78db06 100644
+--- a/tsdb/head.go
++++ b/tsdb/head.go
+@@ -2167,6 +2167,17 @@ func (mc *memChunk) OverlapsClosedInterval(mint, maxt int64) bool {
+ 	return overlapsClosedInterval(mc.minTime, mc.maxTime, mint, maxt)
+ }
+ 
++// xorHeadAppendBound inspects the current in-memory XOR head against the incoming
++// sample timestamp. The bound is walked through the XOR encoding contract
++// before appendPreprocessor applies it.
++func (mc *memChunk) xorHeadAppendBound(sampleTime int64) chunkenc.HeadAppendBound {
++	numBytes := 0
++	if mc.chunk != nil {
++		numBytes = len(mc.chunk.Bytes())
++	}
++	return chunkenc.WalkHeadAppendBound(numBytes, mc.maxTime, sampleTime)
++}
++
+ func overlapsClosedInterval(mint1, maxt1, mint2, maxt2 int64) bool {
+ 	return mint1 <= maxt2 && mint2 <= maxt1
+ }
+diff --git a/tsdb/head_append.go b/tsdb/head_append.go
+index 901694375..86bfb2ae7 100644
+--- a/tsdb/head_append.go
++++ b/tsdb/head_append.go
+@@ -1262,6 +1262,21 @@ func (s *memSeries) appendFloatHistogram(t int64, fh *histogram.FloatHistogram,
+ 	return true, true
+ }
+ 
++// headAppendCutsOnBudgetFirst reports whether XOR head append closes an
++// over-budget chunk before rejecting a sample that overlaps the current head.
++const headAppendCutsOnBudgetFirst = true
++
++func finishXORHeadAppendBound(b chunkenc.HeadAppendBound) chunkenc.HeadAppendBound {
++	b.Overlap = b.MaxTime >= b.SampleTime
++	size := chunkenc.InspectXORHeadBytes(b.NumBytes)
++	b.OverBudget = size.OverBudget
++	return b.WithCutOnBudgetFirst(headAppendCutsOnBudgetFirst)
++}
++
++func init() {
++	chunkenc.BindHeadAppendSizeWalk(finishXORHeadAppendBound)
++}
++
+ // appendPreprocessor takes care of cutting new XOR chunks and m-mapping old ones. XOR chunks are cut based on the
+ // number of samples they contain with a soft cap in bytes.
+ // It is unsafe to call this concurrently with s.iterator(...) without holding the series lock.
+@@ -1269,11 +1284,15 @@ func (s *memSeries) appendFloatHistogram(t int64, fh *histogram.FloatHistogram,
+ func (s *memSeries) appendPreprocessor(t int64, e chunkenc.Encoding, o chunkOpts) (c *memChunk, sampleInOrder, chunkCreated bool) {
+ 	// We target chunkenc.MaxBytesPerXORChunk as a hard for the size of an XOR chunk. We must determine whether to cut
+ 	// a new head chunk without knowing the size of the next sample, however, so we assume the next sample will be a
+-	// maximally-sized sample (19 bytes).
+-	const maxBytesPerXORChunk = chunkenc.MaxBytesPerXORChunk - 19
+-
++	// maximally-sized sample (19 bytes). The size/time bound is walked through
++	// the XOR encoding contract before it is applied here.
+ 	c = s.headChunks
+ 
++	var bound chunkenc.HeadAppendBound
++	if c != nil {
++		bound = c.xorHeadAppendBound(t)
++	}
++
+ 	if c == nil {
+ 		if len(s.mmappedChunks) > 0 && s.mmappedChunks[len(s.mmappedChunks)-1].maxTime >= t {
+ 			// Out of order sample. Sample timestamp is already in the mmapped chunks, so ignore it.
+@@ -1282,7 +1301,7 @@ func (s *memSeries) appendPreprocessor(t int64, e chunkenc.Encoding, o chunkOpts
+ 		// There is no head chunk in this series yet, create the first chunk for the sample.
+ 		c = s.cutNewHeadChunk(t, e, o.chunkRange)
+ 		chunkCreated = true
+-	} else if len(c.chunk.Bytes()) > maxBytesPerXORChunk {
++	} else if bound.ShouldCutBeforeOverlap() {
+ 		c = s.cutNewHeadChunk(t, e, o.chunkRange)
+ 		chunkCreated = true
+ 	}

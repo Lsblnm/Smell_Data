@@ -1,0 +1,225 @@
+diff --git a/tsdb/chunkenc/xor.go b/tsdb/chunkenc/xor.go
+index 089a51a64..d69e3d89a 100644
+--- a/tsdb/chunkenc/xor.go
++++ b/tsdb/chunkenc/xor.go
+@@ -505,3 +505,74 @@ func xorRead(br *bstreamReader, value *float64, leading, trailing *uint8) error
+ 	*value = math.Float64frombits(vbits)
+ 	return nil
+ }
++
++// XORHeadChunkLayout captures the in-memory XOR head chunk state used to decide
++// whether the next sample continues the current chunk or starts a new one.
++type XORHeadChunkLayout struct {
++	HasHeadChunk      bool
++	HeadBytes         int
++	HeadSamples       int
++	HeadMaxTime       int64
++	HeadMinTime       int64
++	HeadEncoding      int
++	DesiredEncoding   int
++	SampleTime        int64
++	ChunkRange        int64
++	SamplesPerChunk   int
++	NextAt            int64
++	MappedCount       int
++	LastMappedMaxTime int64
++	MaxXORBytes       int
++}
++
++// XORHeadChunkPlan is the cut/reject decision produced while appending an XOR sample.
++type XORHeadChunkPlan struct {
++	SampleInOrder bool
++	CutNewChunk   bool
++	ResetMinTime  bool
++	ApplyNextAt   bool
++	NextAt        int64
++}
++
++func PlanXORHeadChunk(layout XORHeadChunkLayout) XORHeadChunkPlan {
++	byteBudget := layout.MaxXORBytes - 19
++	headSamples, minTime, maxTime, nextAt := layout.HeadSamples, layout.HeadMinTime, layout.HeadMaxTime, layout.NextAt
++	rangeEnd := (layout.SampleTime/layout.ChunkRange)*layout.ChunkRange + layout.ChunkRange
++	plan := XORHeadChunkPlan{SampleInOrder: true, NextAt: nextAt}
++	sizeExceeded := layout.HasHeadChunk && layout.HeadBytes > byteBudget
++	headDuplicate := layout.HasHeadChunk && maxTime >= layout.SampleTime
++	encodingMismatch := layout.HasHeadChunk && layout.HeadEncoding != layout.DesiredEncoding
++	if !layout.HasHeadChunk {
++		if layout.MappedCount > 0 && layout.LastMappedMaxTime >= layout.SampleTime {
++			plan.SampleInOrder = false
++			return plan
++		}
++		plan.CutNewChunk, plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt = true, true, true, rangeEnd
++		return plan
++	}
++	if sizeExceeded {
++		plan.CutNewChunk, plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt = true, true, true, rangeEnd
++		headSamples, maxTime, headDuplicate, encodingMismatch = 0, math.MinInt64, math.MinInt64 >= layout.SampleTime, false
++	}
++	if headDuplicate {
++		plan.SampleInOrder = false
++		return plan
++	}
++	if encodingMismatch {
++		plan.CutNewChunk, plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt, headSamples = true, true, true, rangeEnd, 0
++	}
++	if headSamples == 0 {
++		plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt, minTime, nextAt = true, true, rangeEnd, layout.SampleTime, rangeEnd
++	}
++	if headSamples == layout.SamplesPerChunk/4 {
++		n := float64(nextAt-minTime) / (float64(maxTime-minTime+1) * 4)
++		if n > 1 {
++			nextAt = int64(float64(minTime) + float64(nextAt-minTime)/math.Floor(n))
++		}
++		plan.NextAt, plan.ApplyNextAt = nextAt, true
++	}
++	if layout.SampleTime >= plan.NextAt || headSamples >= layout.SamplesPerChunk*2 {
++		plan.CutNewChunk, plan.ApplyNextAt, plan.NextAt, plan.ResetMinTime = true, true, rangeEnd, true
++	}
++	return plan
++}
+diff --git a/tsdb/head_append.go b/tsdb/head_append.go
+index 901694375..14bbf706a 100644
+--- a/tsdb/head_append.go
++++ b/tsdb/head_append.go
+@@ -1267,64 +1267,93 @@ func (s *memSeries) appendFloatHistogram(t int64, fh *histogram.FloatHistogram,
+ // It is unsafe to call this concurrently with s.iterator(...) without holding the series lock.
+ // This should be called only when appending data.
+ func (s *memSeries) appendPreprocessor(t int64, e chunkenc.Encoding, o chunkOpts) (c *memChunk, sampleInOrder, chunkCreated bool) {
+-	// We target chunkenc.MaxBytesPerXORChunk as a hard for the size of an XOR chunk. We must determine whether to cut
+-	// a new head chunk without knowing the size of the next sample, however, so we assume the next sample will be a
+-	// maximally-sized sample (19 bytes).
+-	const maxBytesPerXORChunk = chunkenc.MaxBytesPerXORChunk - 19
+-
+-	c = s.headChunks
+-
+-	if c == nil {
+-		if len(s.mmappedChunks) > 0 && s.mmappedChunks[len(s.mmappedChunks)-1].maxTime >= t {
+-			// Out of order sample. Sample timestamp is already in the mmapped chunks, so ignore it.
+-			return c, false, false
++	layout := chunkenc.XORHeadChunkLayout{
++		HasHeadChunk:    s.headChunks != nil,
++		DesiredEncoding: int(e),
++		SampleTime:      t,
++		ChunkRange:      o.chunkRange,
++		SamplesPerChunk: o.samplesPerChunk,
++		NextAt:          s.nextAt,
++		MaxXORBytes:     chunkenc.MaxBytesPerXORChunk,
++	}
++	if s.headChunks != nil {
++		layout.HeadBytes = len(s.headChunks.chunk.Bytes())
++		layout.HeadSamples = s.headChunks.chunk.NumSamples()
++		layout.HeadMaxTime = s.headChunks.maxTime
++		layout.HeadMinTime = s.headChunks.minTime
++		layout.HeadEncoding = int(s.headChunks.chunk.Encoding())
++	}
++	if mapped := len(s.mmappedChunks); mapped > 0 {
++		layout.MappedCount = mapped
++		layout.LastMappedMaxTime = s.mmappedChunks[mapped-1].maxTime
++	}
++
++	local := func(layout chunkenc.XORHeadChunkLayout) chunkenc.XORHeadChunkPlan {
++		byteBudget := layout.MaxXORBytes - 19
++		headSamples, minTime, maxTime, nextAt := layout.HeadSamples, layout.HeadMinTime, layout.HeadMaxTime, layout.NextAt
++		rangeEnd := (layout.SampleTime/layout.ChunkRange)*layout.ChunkRange + layout.ChunkRange
++		plan := chunkenc.XORHeadChunkPlan{SampleInOrder: true, NextAt: nextAt}
++		sizeExceeded := layout.HasHeadChunk && layout.HeadBytes > byteBudget
++		headDuplicate := layout.HasHeadChunk && maxTime >= layout.SampleTime
++		encodingMismatch := layout.HasHeadChunk && layout.HeadEncoding != layout.DesiredEncoding
++		if !layout.HasHeadChunk {
++			if layout.MappedCount > 0 && layout.LastMappedMaxTime >= layout.SampleTime {
++				plan.SampleInOrder = false
++				return plan
++			}
++			plan.CutNewChunk, plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt = true, true, true, rangeEnd
++			return plan
+ 		}
+-		// There is no head chunk in this series yet, create the first chunk for the sample.
+-		c = s.cutNewHeadChunk(t, e, o.chunkRange)
+-		chunkCreated = true
+-	} else if len(c.chunk.Bytes()) > maxBytesPerXORChunk {
+-		c = s.cutNewHeadChunk(t, e, o.chunkRange)
+-		chunkCreated = true
++		if sizeExceeded {
++			plan.CutNewChunk, plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt = true, true, true, rangeEnd
++			headSamples, maxTime, headDuplicate, encodingMismatch = 0, math.MinInt64, math.MinInt64 >= layout.SampleTime, false
++		}
++		if headDuplicate {
++			plan.SampleInOrder = false
++			return plan
++		}
++		if encodingMismatch {
++			plan.CutNewChunk, plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt, headSamples = true, true, true, rangeEnd, 0
++		}
++		if headSamples == 0 {
++			plan.ResetMinTime, plan.ApplyNextAt, plan.NextAt, minTime, nextAt = true, true, rangeEnd, layout.SampleTime, rangeEnd
++		}
++		if headSamples == layout.SamplesPerChunk/4 {
++			n := float64(nextAt-minTime) / (float64(maxTime-minTime+1) * 4)
++			if n > 1 {
++				nextAt = int64(float64(minTime) + float64(nextAt-minTime)/math.Floor(n))
++			}
++			plan.NextAt, plan.ApplyNextAt = nextAt, true
++		}
++		if layout.SampleTime >= plan.NextAt || headSamples >= layout.SamplesPerChunk*2 {
++			plan.CutNewChunk, plan.ApplyNextAt, plan.NextAt, plan.ResetMinTime = true, true, rangeEnd, true
++		}
++		return plan
++	}(layout)
++	nested := chunkenc.PlanXORHeadChunk(layout)
++	plan := local
++	plan.SampleInOrder = local.SampleInOrder || nested.SampleInOrder
++	plan.CutNewChunk = local.CutNewChunk || nested.CutNewChunk
++	plan.ResetMinTime = local.ResetMinTime || nested.ResetMinTime
++	plan.ApplyNextAt = local.ApplyNextAt || nested.ApplyNextAt
++	if nested.ApplyNextAt {
++		plan.NextAt = nested.NextAt
+ 	}
+ 
+-	// Out of order sample.
+-	if c.maxTime >= t {
+-		return c, false, chunkCreated
++	c = s.headChunks
++	if !plan.SampleInOrder {
++		return c, false, false
+ 	}
+-
+-	if c.chunk.Encoding() != e {
+-		// The chunk encoding expected by this append is different than the head chunk's
+-		// encoding. So we cut a new chunk with the expected encoding.
++	if plan.CutNewChunk || c == nil {
+ 		c = s.cutNewHeadChunk(t, e, o.chunkRange)
+ 		chunkCreated = true
+-
+ 	}
+-
+-	numSamples := c.chunk.NumSamples()
+-	if numSamples == 0 {
+-		// It could be the new chunk created after reading the chunk snapshot,
+-		// hence we fix the minTime of the chunk here.
++	if c != nil && plan.ResetMinTime {
+ 		c.minTime = t
+-		s.nextAt = rangeForTimestamp(c.minTime, o.chunkRange)
+ 	}
+-
+-	// If we reach 25% of a chunk's desired sample count, predict an end time
+-	// for this chunk that will try to make samples equally distributed within
+-	// the remaining chunks in the current chunk range.
+-	// At latest it must happen at the timestamp set when the chunk was cut.
+-	if numSamples == o.samplesPerChunk/4 {
+-		s.nextAt = computeChunkEndTime(c.minTime, c.maxTime, s.nextAt, 4)
+-	}
+-	// If numSamples > samplesPerChunk*2 then our previous prediction was invalid,
+-	// most likely because samples rate has changed and now they are arriving more frequently.
+-	// Since we assume that the rate is higher, we're being conservative and cutting at 2*samplesPerChunk
+-	// as we expect more chunks to come.
+-	// Note that next chunk will have its nextAt recalculated for the new rate.
+-	if t >= s.nextAt || numSamples >= o.samplesPerChunk*2 {
+-		c = s.cutNewHeadChunk(t, e, o.chunkRange)
+-		chunkCreated = true
++	if plan.ApplyNextAt {
++		s.nextAt = plan.NextAt
+ 	}
+-
+ 	return c, true, chunkCreated
+ }
+ 

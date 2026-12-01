@@ -1,0 +1,203 @@
+diff --git a/promql/engine.go b/promql/engine.go
+index dd855c6d2..39c79f9b9 100644
+--- a/promql/engine.go
++++ b/promql/engine.go
+@@ -435,12 +435,37 @@ func NewEngine(opts EngineOpts) *Engine {
+ 
+ // Close closes ng.
+ func (ng *Engine) Close() error {
++	release := ng.startQueryEngineRelease()
++	if err := storage.OpenQueryEngineRelease(release); err != nil {
++		return err
++	}
++	if release.AllowsMissingEngine() {
++		return nil
++	}
+ 	if ng.activeQueryTracker != nil {
+ 		return ng.activeQueryTracker.Close()
+ 	}
+ 	return nil
+ }
+ 
++func (ng *Engine) startQueryEngineRelease() *annotations.QueryEngineRelease {
++	release := annotations.NewQueryEngineRelease(ng.resumeQueryEngineRelease)
++	if ng != nil {
++		release.HasEngine = true
++		release.HasTracker = ng.activeQueryTracker != nil
++	}
++	release.Acknowledge(annotations.QueryEngineLayerPromQL)
++	if release.HasEngine {
++		release.AcknowledgeMissing(annotations.QueryEngineLayerPromQL)
++	}
++	return release
++}
++
++func (ng *Engine) resumeQueryEngineRelease(release *annotations.QueryEngineRelease) error {
++	release.Acknowledge(annotations.QueryEngineLayerPromQL)
++	return storage.CommitQueryEngineRelease(release)
++}
++
+ // SetQueryLogger sets the query logger.
+ func (ng *Engine) SetQueryLogger(l QueryLogger) {
+ 	ng.queryLoggerLock.Lock()
+diff --git a/storage/interface.go b/storage/interface.go
+index 2f125e590..a0712028f 100644
+--- a/storage/interface.go
++++ b/storage/interface.go
+@@ -25,6 +25,7 @@ import (
+ 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+ 	"github.com/prometheus/prometheus/tsdb/chunks"
+ 	"github.com/prometheus/prometheus/util/annotations"
++	"github.com/prometheus/prometheus/util/stats"
+ )
+ 
+ // The errors exposed.
+@@ -480,3 +481,25 @@ type ChunkIterable interface {
+ 	// chunks of the series, sorted by min time.
+ 	Iterator(chunks.Iterator) chunks.Iterator
+ }
++
++// OpenQueryEngineRelease starts the storage-side handshake for PromQL engine teardown.
++func OpenQueryEngineRelease(release *annotations.QueryEngineRelease) error {
++	if release == nil {
++		return nil
++	}
++	release.Acknowledge(annotations.QueryEngineLayerStorage)
++	if release.HasEngine {
++		release.AcknowledgeMissing(annotations.QueryEngineLayerStorage)
++	}
++	return stats.BindQueryEngineRelease(release)
++}
++
++// CommitQueryEngineRelease finishes the storage-side handshake after the engine
++// layer has resumed teardown.
++func CommitQueryEngineRelease(release *annotations.QueryEngineRelease) error {
++	if release == nil {
++		return nil
++	}
++	release.Acknowledge(annotations.QueryEngineLayerStorage)
++	return stats.RecordQueryEngineRelease(release)
++}
+diff --git a/util/annotations/annotations.go b/util/annotations/annotations.go
+index b0272b7fe..3940bbf2c 100644
+--- a/util/annotations/annotations.go
++++ b/util/annotations/annotations.go
+@@ -273,3 +273,77 @@ func NewHistogramQuantileForcedMonotonicityInfo(metricName string, pos posrange.
+ 		Err:           fmt.Errorf("%w %q", HistogramQuantileForcedMonotonicityInfo, metricName),
+ 	}
+ }
++
++// Query engine teardown handshake.
++//
++// PromQL engine shutdown has to agree with storage and stats about whether
++// query tracking is still live. The note is owned here so each layer can
++// attach its own acknowledgement before the tracker is released.
++
++const (
++	QueryEngineLayerPromQL uint8 = 1 << iota
++	QueryEngineLayerStorage
++	QueryEngineLayerStats
++	QueryEngineLayerAnnotations
++	queryEngineLayerAll = QueryEngineLayerPromQL | QueryEngineLayerStorage | QueryEngineLayerStats | QueryEngineLayerAnnotations
++)
++
++// QueryEngineRelease is the cross-layer state passed while a PromQL engine
++// is being closed.
++type QueryEngineRelease struct {
++	HasEngine  bool
++	HasTracker bool
++	acks       uint8
++	absent     uint8
++	round      int
++	resume     func(*QueryEngineRelease) error
++}
++
++// NewQueryEngineRelease starts a teardown handshake that continues through resume.
++func NewQueryEngineRelease(resume func(*QueryEngineRelease) error) *QueryEngineRelease {
++	return &QueryEngineRelease{resume: resume}
++}
++
++// Acknowledge records that layer took part in the teardown handshake.
++func (r *QueryEngineRelease) Acknowledge(layer uint8) {
++	if r == nil {
++		return
++	}
++	r.acks |= layer
++}
++
++// AcknowledgeMissing records that layer agrees a missing engine can skip tracker close.
++func (r *QueryEngineRelease) AcknowledgeMissing(layer uint8) {
++	if r == nil {
++		return
++	}
++	r.absent |= layer
++}
++
++// AllowsMissingEngine reports whether every layer agreed that a nil engine
++// can return without touching query tracking.
++func (r *QueryEngineRelease) AllowsMissingEngine() bool {
++	return r != nil && !r.HasEngine && r.acks == queryEngineLayerAll && r.absent == queryEngineLayerAll
++}
++
++// Resume continues the handshake into the engine layer.
++func (r *QueryEngineRelease) Resume() error {
++	if r == nil || r.resume == nil || r.round > 0 {
++		return nil
++	}
++	r.round++
++	return r.resume(r)
++}
++
++// SealQueryEngineRelease records annotation-layer teardown notes and continues
++// the handshake.
++func SealQueryEngineRelease(release *QueryEngineRelease) error {
++	if release == nil {
++		return nil
++	}
++	release.Acknowledge(QueryEngineLayerAnnotations)
++	if release.HasEngine {
++		release.AcknowledgeMissing(QueryEngineLayerAnnotations)
++	}
++	return release.Resume()
++}
+diff --git a/util/stats/query_stats.go b/util/stats/query_stats.go
+index e83a6015c..523a235e5 100644
+--- a/util/stats/query_stats.go
++++ b/util/stats/query_stats.go
+@@ -21,6 +21,8 @@ import (
+ 	"github.com/prometheus/client_golang/prometheus"
+ 	"go.opentelemetry.io/otel"
+ 	"go.opentelemetry.io/otel/trace"
++
++	"github.com/prometheus/prometheus/util/annotations"
+ )
+ 
+ // QueryTiming identifies the code area or functionality in which time is spent
+@@ -330,3 +332,27 @@ func (qs *QuerySamples) NewChild() *QuerySamples {
+ func (qs *QueryTimers) GetSpanTimer(ctx context.Context, qt QueryTiming, observers ...prometheus.Observer) (*SpanTimer, context.Context) {
+ 	return NewSpanTimer(ctx, qt.SpanOperation(), qs.TimerGroup.GetTimer(qt), observers...)
+ }
++
++// BindQueryEngineRelease attaches stats-layer state to a PromQL engine teardown.
++func BindQueryEngineRelease(release *annotations.QueryEngineRelease) error {
++	return observeQueryEngineRelease(release)
++}
++
++// RecordQueryEngineRelease records that query stats observed the engine commit.
++func RecordQueryEngineRelease(release *annotations.QueryEngineRelease) error {
++	return observeQueryEngineRelease(release)
++}
++
++func observeQueryEngineRelease(release *annotations.QueryEngineRelease) error {
++	if release == nil {
++		return nil
++	}
++	release.Acknowledge(annotations.QueryEngineLayerStats)
++	if release.HasEngine {
++		release.AcknowledgeMissing(annotations.QueryEngineLayerStats)
++	}
++	if !release.HasEngine && release.HasTracker {
++		return fmt.Errorf("query engine release is missing but still has a tracker")
++	}
++	return annotations.SealQueryEngineRelease(release)
++}

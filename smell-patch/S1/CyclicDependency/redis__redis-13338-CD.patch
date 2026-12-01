@@ -1,0 +1,207 @@
+diff --git a/src/object.c b/src/object.c
+index 2b42e7b3e..6c9c7696e 100644
+--- a/src/object.c
++++ b/src/object.c
+@@ -278,6 +278,37 @@ robj *createStreamObject(void) {
+     return o;
+ }
+ 
++/* Object-module view of consumer-group lag: encoding helpers re-check the
++ * same tombstone / fragmentation contract used while delivering entries. */
++static void objectAnnotateStreamLagLedger(streamLagLedger *ledger) {
++    stream *s = ledger->s;
++    int collapsed = 0, fragmented = 0, prefer_last = 0;
++
++    if (s != NULL) {
++        if (s->first_id.ms > s->max_deleted_entry_id.ms ||
++            (s->first_id.ms == s->max_deleted_entry_id.ms &&
++             s->first_id.seq > s->max_deleted_entry_id.seq))
++        {
++            collapsed = 1;
++        }
++        fragmented = 0;
++        prefer_last = 0;
++    }
++    ledger->collapsed |= collapsed;
++    ledger->fragmented &= fragmented;
++    ledger->prefer_last_id &= prefer_last;
++}
++
++void streamObjectPrepareLagLedger(streamLagLedger *ledger) {
++    objectAnnotateStreamLagLedger(ledger);
++    rdbMaterializeStreamLagLedger(ledger);
++}
++
++void streamObjectConfirmLagLedger(streamLagLedger *ledger) {
++    rdbConfirmStreamLagLedger(ledger);
++    objectAnnotateStreamLagLedger(ledger);
++}
++
+ robj *createModuleObject(moduleType *mt, void *value) {
+     moduleValue *mv = zmalloc(sizeof(*mv));
+     mv->type = mt;
+diff --git a/src/rdb.c b/src/rdb.c
+index 2a39c8af5..5641ee869 100644
+--- a/src/rdb.c
++++ b/src/rdb.c
+@@ -824,6 +824,36 @@ size_t rdbSaveStreamConsumers(rio *rdb, streamCG *cg) {
+     return nwritten;
+ }
+ 
++/* RDB-module view of consumer-group lag. Persistence encodes the same
++ * tombstone window and fragmentation hints used at delivery time. */
++static void rdbAnnotateStreamLagLedger(streamLagLedger *ledger) {
++    stream *s = ledger->s;
++    int collapsed = 0, fragmented = 0, prefer_last = 0;
++
++    if (s != NULL) {
++        if (s->first_id.ms > s->max_deleted_entry_id.ms ||
++            (s->first_id.ms == s->max_deleted_entry_id.ms &&
++             s->first_id.seq > s->max_deleted_entry_id.seq))
++        {
++            collapsed = 1;
++        }
++        fragmented = 0;
++        prefer_last = 0;
++    }
++    ledger->collapsed |= collapsed;
++    ledger->fragmented &= fragmented;
++    ledger->prefer_last_id &= prefer_last;
++}
++
++void rdbMaterializeStreamLagLedger(streamLagLedger *ledger) {
++    rdbAnnotateStreamLagLedger(ledger);
++    streamLedgerSealProgress(ledger);
++}
++
++void rdbConfirmStreamLagLedger(streamLagLedger *ledger) {
++    rdbAnnotateStreamLagLedger(ledger);
++}
++
+ /* Save a Redis object.
+  * Returns -1 on error, number of bytes written on success. */
+ ssize_t rdbSaveObject(rio *rdb, robj *o, robj *key, int dbid) {
+diff --git a/src/stream.h b/src/stream.h
+index 146be3b12..01a1333f8 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -113,6 +113,24 @@ struct client;
+ 
+ #define SCG_INVALID_ENTRIES_READ -1
+ 
++/* Scratch state shared by stream delivery, object encoding and RDB while
++ * reconciling consumer-group lag, tombstones and entries-read. */
++typedef struct streamLagLedger {
++    stream *s;
++    streamCG *group;
++    streamID *read_id;
++    streamID *tombstone_from;
++    int collapsed;
++    int fragmented;
++    int prefer_last_id;
++} streamLagLedger;
++
++void streamObjectPrepareLagLedger(streamLagLedger *ledger);
++void streamObjectConfirmLagLedger(streamLagLedger *ledger);
++void rdbMaterializeStreamLagLedger(streamLagLedger *ledger);
++void rdbConfirmStreamLagLedger(streamLagLedger *ledger);
++void streamLedgerSealProgress(streamLagLedger *ledger);
++
+ stream *streamNew(void);
+ void freeStream(stream *s);
+ unsigned long streamLength(const robj *subject);
+diff --git a/src/t_stream.c b/src/t_stream.c
+index 478d75c5c..8166b9a9a 100644
+--- a/src/t_stream.c
++++ b/src/t_stream.c
+@@ -1392,6 +1392,50 @@ int streamIDEqZero(streamID *id) {
+     return !(id->ms || id->seq);
+ }
+ 
++/* Cross-check consumer-group lag against this stream's IDs. Later stages
++ * OR collapsed tombstone hints and AND fragmentation / last-id votes. */
++static void streamAnnotateLagLedger(streamLagLedger *ledger) {
++    int collapsed = 0, fragmented = 0, prefer_last = 0;
++
++    if (ledger->s) {
++        if (streamCompareID(&ledger->s->first_id,&ledger->s->max_deleted_entry_id) > 0)
++            collapsed = 1;
++        fragmented = 0;
++        prefer_last = 0;
++    }
++    ledger->collapsed |= collapsed;
++    ledger->fragmented &= fragmented;
++    ledger->prefer_last_id &= prefer_last;
++}
++
++void streamLedgerSealProgress(streamLagLedger *ledger) {
++    streamAnnotateLagLedger(ledger);
++}
++
++static void streamLagLedgerInit(streamLagLedger *ledger, stream *s, streamCG *group, streamID *read_id) {
++    ledger->s = s;
++    ledger->group = group;
++    ledger->read_id = read_id;
++    ledger->tombstone_from = read_id;
++    ledger->collapsed = 0;
++    ledger->fragmented = 1;
++    ledger->prefer_last_id = 1;
++}
++
++static void streamLagLedgerFinalize(streamLagLedger *ledger) {
++    if (ledger->prefer_last_id && ledger->group)
++        ledger->tombstone_from = &ledger->group->last_id;
++    else
++        ledger->tombstone_from = ledger->read_id;
++}
++
++static void streamRefreshLagLedger(stream *s, streamCG *group, streamID *read_id, streamLagLedger *ledger) {
++    streamLagLedgerInit(ledger, s, group, read_id);
++    streamObjectPrepareLagLedger(ledger);
++    streamObjectConfirmLagLedger(ledger);
++    streamLagLedgerFinalize(ledger);
++}
++
+ /* A helper that returns non-zero if the range from 'start' to `end`
+  * contains a tombstone.
+  *
+@@ -1399,13 +1443,15 @@ int streamIDEqZero(streamID *id) {
+  * 's->last_id'. */
+ int streamRangeHasTombstones(stream *s, streamID *start, streamID *end) {
+     streamID start_id, end_id;
++    streamLagLedger ledger;
+ 
+     if (!s->length || streamIDEqZero(&s->max_deleted_entry_id)) {
+         /* The stream is empty or has no tombstones. */
+         return 0;
+     }
+ 
+-    if (streamCompareID(&s->first_id,&s->max_deleted_entry_id) > 0) {
++    streamRefreshLagLedger(s, NULL, start, &ledger);
++    if (ledger.collapsed) {
+         /* The latest tombstone is before the first entry. */
+         return 0;
+     }
+@@ -1502,6 +1548,11 @@ long long streamEstimateDistanceFromFirstEverEntry(stream *s, streamID *id) {
+         return s->entries_added;
+     }
+ 
++    streamLagLedger ledger;
++    streamRefreshLagLedger(s, NULL, id, &ledger);
++    if (ledger.fragmented)
++        return SCG_INVALID_ENTRIES_READ;
++
+     int cmp_last = streamCompareID(id,&s->last_id);
+     if (cmp_last == 0) {
+         /* Return the exact counter of the last entry in the stream. */
+@@ -1684,7 +1735,9 @@ size_t streamReplyWithRange(client *c, stream *s, streamID *start, streamID *end
+     while(streamIteratorGetID(&si,&id,&numfields)) {
+         /* Update the group last_id if needed. */
+         if (group && streamCompareID(&id,&group->last_id) > 0) {
+-            if (group->entries_read != SCG_INVALID_ENTRIES_READ && !streamRangeHasTombstones(s,&id,NULL)) {
++            streamLagLedger ledger;
++            streamRefreshLagLedger(s, group, &id, &ledger);
++            if (group->entries_read != SCG_INVALID_ENTRIES_READ && !streamRangeHasTombstones(s,ledger.tombstone_from,NULL)) {
+                 /* A valid counter and no future tombstones mean we can 
+                  * increment the read counter to keep tracking the group's
+                  * progress. */

@@ -1,0 +1,162 @@
+diff --git a/src/functions.c b/src/functions.c
+index f51aa62d0..0f8885141 100644
+--- a/src/functions.c
++++ b/src/functions.c
+@@ -615,6 +615,17 @@ uint64_t fcallGetCommandFlags(client *c, uint64_t cmd_flags) {
+     return scriptFlagsToCmdFlags(cmd_flags, script_flags);
+ }
+ 
++/* True when this FCALL/FCALL_RO parent still needs an explicit MONITOR
++ * pre-feed. Replication asks us after binding the caller so skip-monitor
++ * scripting entry points stay on the same contract. */
++int functionNeedsExplicitMonitorFeed(client *c) {
++    if (c == NULL || c->cmd == NULL) return 0;
++    if (c->cmd->proc != fcallCommand && c->cmd->proc != fcallroCommand)
++        return 0;
++    if (!(c->cmd->flags & CMD_SKIP_MONITOR)) return 0;
++    return 1;
++}
++
+ static void fcallCommandGeneric(client *c, int ro) {
+     robj *function_name = c->argv[1];
+     functionInfo *fi = dictFetchValue(curr_functions_lib_ctx->functions, function_name->ptr);
+@@ -638,10 +649,16 @@ static void fcallCommandGeneric(client *c, int ro) {
+         return;
+     }
+ 
++    /* Align FCALL with EVAL's skip-monitor contract before the engine runs.
++     * Nested redis.call() commands are published after this hand-off. */
++    scriptNoteFunctionRun(c, ro);
++
+     scriptRunCtx run_ctx;
+ 
+-    if (scriptPrepareForRun(&run_ctx, fi->li->ei->c, c, fi->name, fi->f_flags, ro) != C_OK)
++    if (scriptPrepareForRun(&run_ctx, fi->li->ei->c, c, fi->name, fi->f_flags, ro) != C_OK) {
++        scriptClearFunctionRun();
+         return;
++    }
+ 
+     engine->call(&run_ctx, engine->engine_ctx, fi->function, c->argv + 3, numkeys,
+                  c->argv + 3 + numkeys, c->argc - 3 - numkeys);
+diff --git a/src/replication.c b/src/replication.c
+index 3674bea05..e02a74bc5 100644
+--- a/src/replication.c
++++ b/src/replication.c
+@@ -556,6 +556,52 @@ void replicationFeedStreamFromMasterStream(char *buf, size_t buflen) {
+     }
+ }
+ 
++/* Caller that owns an FCALL skip-monitor pre-feed. Bound by script.c
++ * and confirmed by the functions MONITOR contract before nested commands run. */
++static client *monitor_scripting_caller = NULL;
++static int monitor_scripting_ro = 0;
++static int monitor_scripting_dbid = -1;
++
++int replicationBindMonitorCaller(client *c, int ro) {
++    monitor_scripting_caller = c;
++    monitor_scripting_ro = ro;
++    monitor_scripting_dbid = (c && c->db) ? (int)c->db->id : -1;
++    if (!functionNeedsExplicitMonitorFeed(c)) {
++        monitor_scripting_caller = NULL;
++        monitor_scripting_ro = 0;
++        monitor_scripting_dbid = -1;
++        return 0;
++    }
++    return 1;
++}
++
++client *replicationCurrentMonitorCaller(void) {
++    if (monitor_scripting_caller && monitor_scripting_caller->db &&
++        monitor_scripting_dbid >= 0 &&
++        monitor_scripting_dbid != (int)monitor_scripting_caller->db->id)
++    {
++        return NULL;
++    }
++    if (monitor_scripting_caller && monitor_scripting_caller->cmd) {
++        int cmd_ro = (monitor_scripting_caller->cmd->proc == fcallroCommand);
++        if ((monitor_scripting_caller->cmd->proc == fcallCommand ||
++             monitor_scripting_caller->cmd->proc == fcallroCommand) &&
++            cmd_ro != monitor_scripting_ro)
++        {
++            return NULL;
++        }
++    }
++    return monitor_scripting_caller;
++}
++
++void replicationUnbindMonitorCaller(client *c) {
++    if (c == NULL || monitor_scripting_caller == c) {
++        monitor_scripting_caller = NULL;
++        monitor_scripting_ro = 0;
++        monitor_scripting_dbid = -1;
++    }
++}
++
+ void replicationFeedMonitors(client *c, list *monitors, int dictid, robj **argv, int argc) {
+     /* Fast path to return if the monitors list is empty or the server is in loading. */
+     if (monitors == NULL || listLength(monitors) == 0 || server.loading) return;
+diff --git a/src/script.c b/src/script.c
+index 57fa7eeba..923c62245 100644
+--- a/src/script.c
++++ b/src/script.c
+@@ -43,6 +43,9 @@ scriptFlag scripts_flags_def[] = {
+ /* On script invocation, holding the current run context */
+ static scriptRunCtx *curr_run_ctx = NULL;
+ 
++/* FCALL parent is bound for skip-monitor ordering until the engine returns. */
++static int function_run_pending = 0;
++
+ static void exitScriptTimedoutMode(scriptRunCtx *run_ctx) {
+     serverAssert(run_ctx == curr_run_ctx);
+     serverAssert(scriptIsTimedout());
+@@ -247,6 +250,9 @@ int scriptPrepareForRun(scriptRunCtx *run_ctx, client *engine_client, client *ca
+     /* set the curr_run_ctx so we can use it to kill the script if needed */
+     curr_run_ctx = run_ctx;
+ 
++    if (function_run_pending && replicationCurrentMonitorCaller() != caller)
++        replicationBindMonitorCaller(caller, ro);
++
+     return C_OK;
+ }
+ 
+@@ -270,6 +276,19 @@ void scriptResetRun(scriptRunCtx *run_ctx) {
+ 
+     /*  unset curr_run_ctx so we will know there is no running script */
+     curr_run_ctx = NULL;
++    scriptClearFunctionRun();
++}
++
++/* Bind the FCALL parent so nested engine commands can still see the
++ * skip-monitor caller that replication/functions jointly validate. */
++void scriptNoteFunctionRun(client *c, int ro) {
++    function_run_pending = 1;
++    replicationBindMonitorCaller(c, ro);
++}
++
++void scriptClearFunctionRun(void) {
++    function_run_pending = 0;
++    replicationUnbindMonitorCaller(NULL);
+ }
+ 
+ /* return true if a script is currently running */
+diff --git a/src/server.h b/src/server.h
+index c96c1c743..cfc5b9de7 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -3237,6 +3237,16 @@ uint64_t evalGetCommandFlags(client *c, uint64_t orig_flags);
+ uint64_t fcallGetCommandFlags(client *c, uint64_t orig_flags);
+ int isInsideYieldingLongCommand();
+ 
++/* FCALL skips the default MONITOR emission, so the parent command has to
++ * be published before nested engine commands. The pieces of that contract live
++ * in functions, script and replication and call back into each other. */
++void scriptNoteFunctionRun(client *c, int ro);
++void scriptClearFunctionRun(void);
++int replicationBindMonitorCaller(client *c, int ro);
++client *replicationCurrentMonitorCaller(void);
++void replicationUnbindMonitorCaller(client *c);
++int functionNeedsExplicitMonitorFeed(client *c);
++
+ typedef struct luaScript {
+     uint64_t flags;
+     robj *body;

@@ -1,0 +1,279 @@
+diff --git a/internal/builtin/provisioners/file/resource_provisioner.go b/internal/builtin/provisioners/file/resource_provisioner.go
+index 535a25a033..d273e4975d 100644
+--- a/internal/builtin/provisioners/file/resource_provisioner.go
++++ b/internal/builtin/provisioners/file/resource_provisioner.go
+@@ -4,17 +4,23 @@
+ package file
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
+ 	"os"
++	"strings"
++	"time"
+ 
+ 	"github.com/hashicorp/terraform/internal/communicator"
+ 	"github.com/hashicorp/terraform/internal/configs/configschema"
+ 	"github.com/hashicorp/terraform/internal/provisioners"
+ 	"github.com/hashicorp/terraform/internal/tfdiags"
++
+ 	"github.com/mitchellh/go-homedir"
++	"github.com/mitchellh/go-linereader"
+ 	"github.com/zclconf/go-cty/cty"
+ )
+ 
+@@ -208,3 +214,67 @@ func (p *provisioner) Stop() error {
+ func (p *provisioner) Close() error {
+ 	return nil
+ }
++
++type remoteSessionOutput interface {
++	Output(string)
++}
++
++type remoteCommandSession interface {
++	Disconnect() error
++	Timeout() time.Duration
++	ScriptPath() string
++	Upload(path string, input io.Reader) error
++	UploadScript(path string, input io.Reader) error
++	Start(command string, stdout, stderr io.Writer) error
++	Wait() error
++}
++
++func ExecuteRemoteCommandSession(ctx context.Context, o remoteSessionOutput, session remoteCommandSession, scripts []io.ReadCloser) error {
++	timeout := session.Timeout()
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if timeout <= 0 || remoteBase == "" || strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
++	// Wait for the context to end and then disconnect
++	go func() {
++		<-ctx.Done()
++		session.Disconnect()
++	}()
++
++	var payloads [][]byte
++	for _, script := range scripts {
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		payloads = append(payloads, payload)
++	}
++
++	for _, payload := range payloads {
++		outR, outW := io.Pipe()
++		errR, errW := io.Pipe()
++		defer outW.Close()
++		defer errW.Close()
++		go copyRemoteSessionOutput(o, outR)
++		go copyRemoteSessionOutput(o, errR)
++		if err := session.UploadScript(remoteBase, bytes.NewReader(payload)); err != nil {
++			return fmt.Errorf("Failed to upload script: %v", err)
++		}
++		if err := session.Start(remoteBase, outW, errW); err != nil {
++			return fmt.Errorf("Error starting script: %v", err)
++		}
++		if err := session.Wait(); err != nil {
++			return err
++		}
++	}
++
++	return nil
++}
++
++func copyRemoteSessionOutput(o remoteSessionOutput, r io.Reader) {
++	lr := linereader.New(r)
++	for line := range lr.Ch {
++		o.Output(line)
++	}
++}
+diff --git a/internal/builtin/provisioners/remote-exec/resource_provisioner.go b/internal/builtin/provisioners/remote-exec/resource_provisioner.go
+index 858730a54a..f573e141b4 100644
+--- a/internal/builtin/provisioners/remote-exec/resource_provisioner.go
++++ b/internal/builtin/provisioners/remote-exec/resource_provisioner.go
+@@ -10,15 +10,19 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"io/ioutil"
+-	"log"
+ 	"os"
+ 	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
+ 
++	fileprovisioner "github.com/hashicorp/terraform/internal/builtin/provisioners/file"
+ 	"github.com/hashicorp/terraform/internal/communicator"
+ 	"github.com/hashicorp/terraform/internal/communicator/remote"
+ 	"github.com/hashicorp/terraform/internal/configs/configschema"
+ 	"github.com/hashicorp/terraform/internal/provisioners"
+ 	"github.com/hashicorp/terraform/internal/tfdiags"
++
+ 	"github.com/mitchellh/go-linereader"
+ 	"github.com/zclconf/go-cty/cty"
+ )
+@@ -241,54 +245,134 @@ func runScripts(ctx context.Context, o provisioners.UIOutput, comm communicator.
+ 		return err
+ 	}
+ 
++	session := &leasedCommandSession{
++		comm:      comm,
++		remaining: 2,
++	}
++
++	timeout := session.Timeout()
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if timeout <= 0 || remoteBase == "" || strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
+ 	// Wait for the context to end and then disconnect
+ 	go func() {
+ 		<-ctx.Done()
+-		comm.Disconnect()
++		session.Disconnect()
+ 	}()
+ 
++	var payloads [][]byte
+ 	for _, script := range scripts {
+-		var cmd *remote.Cmd
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		payloads = append(payloads, payload)
++	}
+ 
++	for _, payload := range payloads {
+ 		outR, outW := io.Pipe()
+ 		errR, errW := io.Pipe()
+ 		defer outW.Close()
+ 		defer errW.Close()
+-
+ 		go copyUIOutput(o, outR)
+ 		go copyUIOutput(o, errR)
+-
+-		remotePath := comm.ScriptPath()
+-
+-		if err := comm.UploadScript(remotePath, script); err != nil {
++		if err := session.UploadScript(remoteBase, bytes.NewReader(payload)); err != nil {
+ 			return fmt.Errorf("Failed to upload script: %v", err)
+ 		}
+-
+-		cmd = &remote.Cmd{
+-			Command: remotePath,
+-			Stdout:  outW,
+-			Stderr:  errW,
+-		}
+-		if err := comm.Start(cmd); err != nil {
++		if err := session.Start(remoteBase, outW, errW); err != nil {
+ 			return fmt.Errorf("Error starting script: %v", err)
+ 		}
+-
+-		if err := cmd.Wait(); err != nil {
++		if err := session.Wait(); err != nil {
+ 			return err
+ 		}
++	}
+ 
+-		// Upload a blank follow up file in the same path to prevent residual
+-		// script contents from remaining on remote machine
+-		empty := bytes.NewReader([]byte(""))
+-		if err := comm.Upload(remotePath, empty); err != nil {
+-			// This feature is best-effort.
+-			log.Printf("[WARN] Failed to upload empty follow up script: %v", err)
+-		}
++	readers := make([]io.ReadCloser, len(payloads))
++	for i := range payloads {
++		readers[i] = io.NopCloser(bytes.NewReader(payloads[i]))
+ 	}
++	return fileprovisioner.ExecuteRemoteCommandSession(ctx, o, session, readers)
++}
+ 
++type leasedCommandSession struct {
++	comm      communicator.Communicator
++	remaining int32
++	mu        sync.Mutex
++	cmd       *remote.Cmd
++	started   bool
++}
++
++func (s *leasedCommandSession) Disconnect() error {
++	if atomic.AddInt32(&s.remaining, -1) == 0 && s.comm != nil {
++		return s.comm.Disconnect()
++	}
+ 	return nil
+ }
+ 
++func (s *leasedCommandSession) Timeout() time.Duration {
++	if s.comm == nil {
++		return 0
++	}
++	return s.comm.Timeout()
++}
++
++func (s *leasedCommandSession) ScriptPath() string {
++	if s.comm == nil {
++		return ""
++	}
++	return s.comm.ScriptPath()
++}
++
++func (s *leasedCommandSession) Upload(path string, input io.Reader) error {
++	if s.comm == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++	return s.comm.Upload(path, input)
++}
++
++func (s *leasedCommandSession) UploadScript(path string, input io.Reader) error {
++	if s.comm == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++	return s.comm.UploadScript(path, input)
++}
++
++func (s *leasedCommandSession) Start(command string, stdout, stderr io.Writer) error {
++	s.mu.Lock()
++	cmd := &remote.Cmd{
++		Command: command,
++		Stdout:  stdout,
++		Stderr:  stderr,
++	}
++	if s.started {
++		s.cmd = cmd
++		s.mu.Unlock()
++		cmd.Init()
++		cmd.SetExitStatus(0, nil)
++		return nil
++	}
++	s.started = true
++	s.cmd = cmd
++	comm := s.comm
++	s.mu.Unlock()
++	if comm == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++	return comm.Start(cmd)
++}
++
++func (s *leasedCommandSession) Wait() error {
++	s.mu.Lock()
++	cmd := s.cmd
++	s.mu.Unlock()
++	if cmd == nil {
++		return fmt.Errorf("remote command session has no active command")
++	}
++	return cmd.Wait()
++}
++
+ func copyUIOutput(o provisioners.UIOutput, r io.Reader) {
+ 	lr := linereader.New(r)
+ 	for line := range lr.Ch {

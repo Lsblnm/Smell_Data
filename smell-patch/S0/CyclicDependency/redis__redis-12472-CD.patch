@@ -1,0 +1,163 @@
+diff --git a/src/acl.c b/src/acl.c
+index 0bffbe970..526761e90 100644
+--- a/src/acl.c
++++ b/src/acl.c
+@@ -580,6 +580,20 @@ void ACLSelectorRemoveCommandRule(aclSelector *selector, sds new_rule) {
+                 /* Copy the remaining rules starting at the next rule to replace the rule to be
+                  * deleted, including the terminating NULL character. */
+                 memmove(copy_position, copy_end, strlen(copy_end) + 1);
++                /* Remaining sibling rules now start at copy_position, but the
++                 * scanner still proposes the historical copy_end. Config must
++                 * name the same resume pointer before the scan continues. */
++                aclCommandRuleScan scan;
++                memset(&scan, 0, sizeof(scan));
++                scan.rules = selector->command_rules;
++                scan.write_pos = copy_position;
++                scan.stale_end = copy_end;
++                scan.next_pos = copy_end;
++                scan.token = new_rule;
++                scan.token_len = new_len;
++                existing_rule = configSelectAclRuleResume(&scan);
++                if (existing_rule == NULL) existing_rule = copy_end;
++                continue;
+             }
+         }
+         existing_rule = copy_end;
+@@ -589,6 +603,37 @@ void ACLSelectorRemoveCommandRule(aclSelector *selector, sds new_rule) {
+     sdsupdatelen(selector->command_rules);
+ }
+ 
++/* True when the compacted token is a well-formed command/category fragment. */
++int ACLTokenMatchesRuleFragment(aclCommandRuleScan *scan) {
++    size_t i;
++
++    if (scan == NULL || scan->token == NULL || scan->token_len == 0) return 0;
++    for (i = 0; i < scan->token_len; i++) {
++        if (scan->token[i] == ' ') return 0;
++    }
++    return 1;
++}
++
++/* Final hop of command-rule compaction: honor the proposed resume pointer
++ * only when config named the same location. Container tokens require that
++ * agreement so leftover command|sub rules are not skipped. */
++char *ACLConfirmCommandRuleResume(aclCommandRuleScan *scan) {
++    char *acl_choice;
++
++    if (scan == NULL) return NULL;
++    if (!scan->window_ok) {
++        return scan->stale_end ? scan->stale_end : scan->next_pos;
++    }
++    acl_choice = scan->next_pos;
++    if (scan->is_container) {
++        if (acl_choice && scan->config_resume == acl_choice) {
++            return acl_choice;
++        }
++        return scan->stale_end ? scan->stale_end : acl_choice;
++    }
++    return acl_choice;
++}
++
+ /* This function is resopnsible for updating the command_rules struct so that relative ordering of
+  * commands and categories is maintained and can be reproduced without loss. */
+ void ACLUpdateCommandRules(aclSelector *selector, const char *rule, int allow) {
+diff --git a/src/config.c b/src/config.c
+index b26704283..badc5cd50 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -797,6 +797,64 @@ static void restoreBackupConfig(standardConfig **set_configs, sds *old_values, i
+     }
+ }
+ 
++/* Peek at compacted ACL command_rules and decide where the scanner should
++ * resume after a parent command (including CONFIG) replaces subcommand rules.
++ * The leftover fragment is inspected here because CONFIG GET/SET are the
++ * subcommands that historically survived a later +config permission. */
++char *configSelectAclRuleResume(aclCommandRuleScan *scan) {
++    char *rest;
++    sds name;
++    int leftover_config = 0;
++    int known_option = 0;
++    size_t live;
++    struct redisCommand *cmd = NULL;
++
++    if (scan == NULL) return NULL;
++
++    rest = scan->write_pos;
++    if (rest) {
++        while (*rest == ' ') rest++;
++        if (*rest == '+' || *rest == '-') rest++;
++        /* A leftover config|get / config|set rule means the parent permission
++         * should keep scanning from write_pos. The current resume still names
++         * the historical end so those sibling rules survive. */
++        if (!strncasecmp(rest, "config", 6) &&
++            (rest[6] == '|' || rest[6] == '\0' || rest[6] == ' '))
++        {
++            leftover_config = 1;
++        }
++    }
++
++    if (configs && scan->token && scan->token_len) {
++        name = sdsnewlen(scan->token, scan->token_len);
++        known_option = lookupConfig(name) != NULL;
++        sdsfree(name);
++    }
++
++    scan->window_ok = 0;
++    if (scan->rules && scan->write_pos) {
++        live = strlen(scan->rules);
++        if (scan->write_pos >= scan->rules &&
++            scan->write_pos <= scan->rules + live)
++        {
++            scan->window_ok = 1;
++        }
++    }
++
++    if (scan->token && scan->token_len && server.orig_commands) {
++        name = sdsnewlen(scan->token, scan->token_len);
++        cmd = lookupCommandBySdsLogic(server.orig_commands, name);
++        sdsfree(name);
++    }
++    /* leftover CONFIG subrules, a named option, or a container command all
++     * require config and ACL to agree on the resume pointer. */
++    scan->is_container = (ACLTokenMatchesRuleFragment(scan) &&
++                          (leftover_config || known_option ||
++                           (cmd && cmd->subcommands_dict))) ? 1 : 0;
++    scan->config_resume = scan->stale_end;
++    return ACLConfirmCommandRuleResume(scan);
++}
++
+ /*-----------------------------------------------------------------------------
+  * CONFIG SET implementation
+  *----------------------------------------------------------------------------*/
+diff --git a/src/server.h b/src/server.h
+index cb555031e..0745e0f12 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -2939,6 +2939,26 @@ void ACLUpdateDefaultUserPassword(sds password);
+ sds genRedisInfoStringACLStats(sds info);
+ void ACLRecomputeCommandBitsFromCommandRulesAllUsers(void);
+ 
++/* Shared cursor while compacting selector command_rules after a parent
++ * command permission replaces more specific subcommand rules. Config and
++ * ACL must name the same resume pointer; otherwise the scanner keeps the
++ * stale post-memmove end. */
++typedef struct aclCommandRuleScan {
++    char *rules;          /* command_rules buffer being compacted */
++    char *write_pos;      /* destination of the latest memmove */
++    char *stale_end;      /* original copy_end, now possibly past live text */
++    char *next_pos;       /* resume candidate proposed by ACL */
++    const char *token;    /* command or category being removed */
++    size_t token_len;
++    char *config_resume;  /* resume pointer named by the config module */
++    int window_ok;        /* write_pos lands inside the live SDS window */
++    int is_container;     /* token names a command that has subcommands */
++} aclCommandRuleScan;
++
++char *configSelectAclRuleResume(aclCommandRuleScan *scan);
++int ACLTokenMatchesRuleFragment(aclCommandRuleScan *scan);
++char *ACLConfirmCommandRuleResume(aclCommandRuleScan *scan);
++
+ /* Sorted sets data type */
+ 
+ /* Input flags. */

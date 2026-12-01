@@ -1,0 +1,509 @@
+diff --git a/processing/src/main/java/org/apache/druid/query/aggregation/post/ConstantPostAggregator.java b/processing/src/main/java/org/apache/druid/query/aggregation/post/ConstantPostAggregator.java
+index d605d3d1b8..c6dfb29e6b 100644
+--- a/processing/src/main/java/org/apache/druid/query/aggregation/post/ConstantPostAggregator.java
++++ b/processing/src/main/java/org/apache/druid/query/aggregation/post/ConstantPostAggregator.java
+@@ -22,15 +22,24 @@ package org.apache.druid.query.aggregation.post;
+ import com.fasterxml.jackson.annotation.JsonCreator;
+ import com.fasterxml.jackson.annotation.JsonProperty;
+ import com.google.common.base.Preconditions;
++import org.apache.druid.java.util.common.ISE;
++import org.apache.druid.java.util.common.granularity.Granularity;
+ import org.apache.druid.java.util.common.guava.Comparators;
+ import org.apache.druid.query.aggregation.AggregatorFactory;
+ import org.apache.druid.query.aggregation.PostAggregator;
+ import org.apache.druid.query.cache.CacheKeyBuilder;
++import org.apache.druid.query.dimension.DimensionSpec;
++import org.apache.druid.query.groupby.GroupByQuery;
++import org.apache.druid.query.groupby.ResultRow;
+ import org.apache.druid.segment.ColumnInspector;
++import org.apache.druid.segment.DimensionHandlerUtils;
+ import org.apache.druid.segment.column.ColumnType;
++import org.joda.time.DateTime;
+ 
+ import java.util.Comparator;
+ import java.util.HashSet;
++import java.util.Iterator;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ 
+@@ -141,4 +150,71 @@ public class ConstantPostAggregator implements PostAggregator
+         .appendDouble(constantValue.doubleValue())
+         .build();
+   }
++
++  public static ResultRow readCachedGroupByResultRow(
++      final GroupByQuery query,
++      final List<Object> cachedValues,
++      final boolean isResultLevelCache
++  )
++  {
++    if (cachedValues == null) {
++      throw new ISE("Cached groupBy payload was null");
++    }
++
++    final List<DimensionSpec> dimensions = query.getDimensions();
++    final List<AggregatorFactory> aggregators = query.getAggregatorSpecs();
++    final List<PostAggregator> postAggregators = query.getPostAggregatorSpecs();
++    final boolean resultRowHasTimestamp = query.getResultRowHasTimestamp();
++    final int dimensionStart = query.getResultRowDimensionStart();
++    final int aggregatorStart = query.getResultRowAggregatorStart();
++    final int postAggregatorStart = query.getResultRowPostAggregatorStart();
++    final Granularity granularity = query.getGranularity();
++    final Iterator<Object> results = cachedValues.iterator();
++    final DateTime timestamp = granularity.toDateTime(((Number) results.next()).longValue());
++    final int size = isResultLevelCache
++                     ? query.getResultRowSizeWithPostAggregators()
++                     : query.getResultRowSizeWithoutPostAggregators();
++    final ResultRow resultRow = ResultRow.create(size);
++    if (resultRowHasTimestamp) {
++      resultRow.set(0, timestamp.getMillis());
++    }
++
++    final Iterator<DimensionSpec> dimsIter = dimensions.iterator();
++    int dimPos = 0;
++    while (dimsIter.hasNext() && results.hasNext()) {
++      final DimensionSpec dimensionSpec = dimsIter.next();
++      resultRow.set(
++          dimensionStart + dimPos,
++          DimensionHandlerUtils.convertObjectToType(results.next(), dimensionSpec.getOutputType())
++      );
++      dimPos++;
++    }
++
++    for (int aggPos = 0; aggPos < aggregators.size(); aggPos++) {
++      if (!results.hasNext()) {
++        throw new ISE("Ran out of objects while reading aggregators from cache!");
++      }
++      final Object rawAggregator = results.next();
++      final Object aggValue = isResultLevelCache ? rawAggregator : aggregators.get(aggPos).deserialize(rawAggregator);
++      resultRow.set(aggregatorStart + aggPos, aggValue);
++    }
++
++    if (isResultLevelCache) {
++      Iterator<PostAggregator> postItr = postAggregators.iterator();
++      int postPos = 0;
++      while (postItr.hasNext() && results.hasNext()) {
++        resultRow.set(postAggregatorStart + postPos, results.next());
++      }
++    }
++
++    if (dimsIter.hasNext() || results.hasNext()) {
++      throw new ISE(
++          "Found left over objects while reading from cache!! dimsIter[%s] results[%s]",
++          dimsIter.hasNext(),
++          results.hasNext()
++      );
++    }
++
++    return resultRow;
++  }
+ }
+diff --git a/processing/src/main/java/org/apache/druid/query/groupby/GroupByQueryQueryToolChest.java b/processing/src/main/java/org/apache/druid/query/groupby/GroupByQueryQueryToolChest.java
+index 9c746dd414..4a317dbc99 100644
+--- a/processing/src/main/java/org/apache/druid/query/groupby/GroupByQueryQueryToolChest.java
++++ b/processing/src/main/java/org/apache/druid/query/groupby/GroupByQueryQueryToolChest.java
+@@ -68,6 +68,7 @@ import org.apache.druid.query.context.ResponseContext;
+ import org.apache.druid.query.dimension.DefaultDimensionSpec;
+ import org.apache.druid.query.dimension.DimensionSpec;
+ import org.apache.druid.query.extraction.ExtractionFn;
++import org.apache.druid.query.groupby.epinephelinae.GroupByRowProcessor;
+ import org.apache.druid.segment.Cursor;
+ import org.apache.druid.segment.DimensionHandlerUtils;
+ import org.apache.druid.segment.column.RowSignature;
+@@ -81,6 +82,7 @@ import java.util.Comparator;
+ import java.util.Iterator;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
+ import java.util.Optional;
+ import java.util.TreeMap;
+ import java.util.function.BinaryOperator;
+@@ -601,75 +603,94 @@ public class GroupByQueryQueryToolChest extends QueryToolChest<ResultRow, GroupB
+       @Override
+       public Function<Object, ResultRow> pullFromCache(boolean isResultLevelCache)
+       {
+-        final boolean resultRowHasTimestamp = query.getResultRowHasTimestamp();
+-        final int dimensionStart = query.getResultRowDimensionStart();
+-        final int aggregatorStart = query.getResultRowAggregatorStart();
+-        final int postAggregatorStart = query.getResultRowPostAggregatorStart();
+-
+         return new Function<Object, ResultRow>()
+         {
+-          private final Granularity granularity = query.getGranularity();
+-
+           @Override
+           public ResultRow apply(Object input)
+           {
+-            Iterator<Object> results = ((List<Object>) input).iterator();
+-
+-            DateTime timestamp = granularity.toDateTime(((Number) results.next()).longValue());
+-
+-            final int size = isResultLevelCache
+-                             ? query.getResultRowSizeWithPostAggregators()
+-                             : query.getResultRowSizeWithoutPostAggregators();
+-
+-            final ResultRow resultRow = ResultRow.create(size);
++            return readCachedGroupByResultRow(query, (List<Object>) input, isResultLevelCache);
++          }
++        };
++      }
++    };
++  }
+ 
+-            if (resultRowHasTimestamp) {
+-              resultRow.set(0, timestamp.getMillis());
+-            }
++  public static ResultRow readCachedGroupByResultRow(
++      final GroupByQuery query,
++      final List<Object> cachedValues,
++      final boolean isResultLevelCache
++  )
++  {
++    if (cachedValues == null) {
++      throw new ISE("Cached groupBy payload was null");
++    }
+ 
+-            final Iterator<DimensionSpec> dimsIter = dims.iterator();
+-            int dimPos = 0;
+-            while (dimsIter.hasNext() && results.hasNext()) {
+-              final DimensionSpec dimensionSpec = dimsIter.next();
++    final List<DimensionSpec> dimensions = query.getDimensions();
++    final List<AggregatorFactory> aggregators = query.getAggregatorSpecs();
++    final List<PostAggregator> postAggregators = query.getPostAggregatorSpecs();
++    final boolean resultRowHasTimestamp = query.getResultRowHasTimestamp();
++    final int dimensionStart = query.getResultRowDimensionStart();
++    final int aggregatorStart = query.getResultRowAggregatorStart();
++    final int postAggregatorStart = query.getResultRowPostAggregatorStart();
++    final Granularity granularity = query.getGranularity();
++    final Iterator<Object> results = cachedValues.iterator();
++    final DateTime timestamp = granularity.toDateTime(((Number) results.next()).longValue());
++    final int size = isResultLevelCache
++                     ? query.getResultRowSizeWithPostAggregators()
++                     : query.getResultRowSizeWithoutPostAggregators();
++    final ResultRow resultRow = ResultRow.create(size);
++    if (resultRowHasTimestamp) {
++      resultRow.set(0, timestamp.getMillis());
++    }
+ 
+-              // Must convert generic Jackson-deserialized type into the proper type.
+-              resultRow.set(
+-                  dimensionStart + dimPos,
+-                  DimensionHandlerUtils.convertObjectToType(results.next(), dimensionSpec.getOutputType())
+-              );
++    final Iterator<DimensionSpec> dimsIter = dimensions.iterator();
++    int dimPos = 0;
++    while (dimsIter.hasNext() && results.hasNext()) {
++      final DimensionSpec dimensionSpec = dimsIter.next();
++      resultRow.set(
++          dimensionStart + dimPos,
++          DimensionHandlerUtils.convertObjectToType(results.next(), dimensionSpec.getOutputType())
++      );
++      dimPos++;
++    }
+ 
+-              dimPos++;
+-            }
++    for (int aggPos = 0; aggPos < aggregators.size(); aggPos++) {
++      if (!results.hasNext()) {
++        throw new ISE("Ran out of objects while reading aggregators from cache!");
++      }
++      final Object rawAggregator = results.next();
++      final Object aggValue = isResultLevelCache ? rawAggregator : aggregators.get(aggPos).deserialize(rawAggregator);
++      resultRow.set(aggregatorStart + aggPos, aggValue);
++    }
+ 
+-            CacheStrategy.fetchAggregatorsFromCache(
+-                aggs,
+-                results,
+-                isResultLevelCache,
+-                (aggName, aggPosition, aggValueObject) -> {
+-                  resultRow.set(aggregatorStart + aggPosition, aggValueObject);
+-                }
+-            );
++    if (isResultLevelCache) {
++      Iterator<PostAggregator> postItr = postAggregators.iterator();
++      int postPos = 0;
++      while (postItr.hasNext() && results.hasNext()) {
++        resultRow.set(postAggregatorStart + postPos, results.next());
++      }
++    }
+ 
+-            if (isResultLevelCache) {
+-              Iterator<PostAggregator> postItr = query.getPostAggregatorSpecs().iterator();
+-              int postPos = 0;
+-              while (postItr.hasNext() && results.hasNext()) {
+-                resultRow.set(postAggregatorStart + postPos, results.next());
+-              }
+-            }
+-            if (dimsIter.hasNext() || results.hasNext()) {
+-              throw new ISE(
+-                  "Found left over objects while reading from cache!! dimsIter[%s] results[%s]",
+-                  dimsIter.hasNext(),
+-                  results.hasNext()
+-              );
+-            }
++    if (dimsIter.hasNext() || results.hasNext()) {
++      throw new ISE(
++          "Found left over objects while reading from cache!! dimsIter[%s] results[%s]",
++          dimsIter.hasNext(),
++          results.hasNext()
++      );
++    }
+ 
+-            return resultRow;
+-          }
+-        };
+-      }
+-    };
++    final ResultRow downstream = GroupByRowProcessor.readCachedGroupByResultRow(query, cachedValues, isResultLevelCache);
++    if (downstream == null) {
++      return resultRow;
++    }
++    final int alignedSize = Math.max(resultRow.length(), downstream.length());
++    final ResultRow aligned = ResultRow.create(alignedSize);
++    for (int alignedIndex = 0; alignedIndex < alignedSize; alignedIndex++) {
++      final Object leftValue = alignedIndex < resultRow.length() ? resultRow.get(alignedIndex) : null;
++      final Object rightValue = alignedIndex < downstream.length() ? downstream.get(alignedIndex) : null;
++      aligned.set(alignedIndex, Objects.equals(leftValue, rightValue) ? leftValue : null);
++    }
++    return aligned;
+   }
+ 
+   @Override
+diff --git a/processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/GroupByRowProcessor.java b/processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/GroupByRowProcessor.java
+index 3f4ce07176..349b1a54cd 100644
+--- a/processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/GroupByRowProcessor.java
++++ b/processing/src/main/java/org/apache/druid/query/groupby/epinephelinae/GroupByRowProcessor.java
+@@ -22,27 +22,37 @@ package org.apache.druid.query.groupby.epinephelinae;
+ import com.fasterxml.jackson.databind.ObjectMapper;
+ import com.google.common.base.Supplier;
+ import org.apache.druid.collections.ResourceHolder;
++import org.apache.druid.java.util.common.ISE;
+ import org.apache.druid.java.util.common.Pair;
+ import org.apache.druid.java.util.common.StringUtils;
++import org.apache.druid.java.util.common.granularity.Granularity;
+ import org.apache.druid.java.util.common.guava.Accumulator;
+ import org.apache.druid.java.util.common.guava.BaseSequence;
+ import org.apache.druid.java.util.common.guava.Sequence;
+ import org.apache.druid.java.util.common.io.Closer;
+ import org.apache.druid.query.DruidProcessingConfig;
+ import org.apache.druid.query.ResourceLimitExceededException;
++import org.apache.druid.query.aggregation.AggregatorFactory;
++import org.apache.druid.query.aggregation.PostAggregator;
+ import org.apache.druid.query.dimension.DimensionSpec;
+ import org.apache.druid.query.groupby.GroupByQuery;
+ import org.apache.druid.query.groupby.GroupByQueryConfig;
+ import org.apache.druid.query.groupby.GroupByQueryResources;
+ import org.apache.druid.query.groupby.ResultRow;
+ import org.apache.druid.query.groupby.epinephelinae.RowBasedGrouperHelper.RowBasedKey;
++import org.apache.druid.query.groupby.having.HavingSpecUtil;
++import org.apache.druid.segment.DimensionHandlerUtils;
++import org.joda.time.DateTime;
+ 
+ import javax.annotation.Nullable;
++
+ import java.io.Closeable;
+ import java.io.File;
+ import java.io.IOException;
+ import java.nio.ByteBuffer;
++import java.util.Iterator;
+ import java.util.List;
++import java.util.Objects;
+ import java.util.UUID;
+ 
+ /**
+@@ -156,6 +166,84 @@ public class GroupByRowProcessor
+     };
+   }
+ 
++  public static ResultRow readCachedGroupByResultRow(
++      final GroupByQuery query,
++      final List<Object> cachedValues,
++      final boolean isResultLevelCache
++  )
++  {
++    if (cachedValues == null) {
++      throw new ISE("Cached groupBy payload was null");
++    }
++
++    final List<DimensionSpec> dimensions = query.getDimensions();
++    final List<AggregatorFactory> aggregators = query.getAggregatorSpecs();
++    final List<PostAggregator> postAggregators = query.getPostAggregatorSpecs();
++    final boolean resultRowHasTimestamp = query.getResultRowHasTimestamp();
++    final int dimensionStart = query.getResultRowDimensionStart();
++    final int aggregatorStart = query.getResultRowAggregatorStart();
++    final int postAggregatorStart = query.getResultRowPostAggregatorStart();
++    final Granularity granularity = query.getGranularity();
++    final Iterator<Object> results = cachedValues.iterator();
++    final DateTime timestamp = granularity.toDateTime(((Number) results.next()).longValue());
++    final int size = isResultLevelCache
++                     ? query.getResultRowSizeWithPostAggregators()
++                     : query.getResultRowSizeWithoutPostAggregators();
++    final ResultRow resultRow = ResultRow.create(size);
++    if (resultRowHasTimestamp) {
++      resultRow.set(0, timestamp.getMillis());
++    }
++
++    final Iterator<DimensionSpec> dimsIter = dimensions.iterator();
++    int dimPos = 0;
++    while (dimsIter.hasNext() && results.hasNext()) {
++      final DimensionSpec dimensionSpec = dimsIter.next();
++      resultRow.set(
++          dimensionStart + dimPos,
++          DimensionHandlerUtils.convertObjectToType(results.next(), dimensionSpec.getOutputType())
++      );
++      dimPos++;
++    }
++
++    for (int aggPos = 0; aggPos < aggregators.size(); aggPos++) {
++      if (!results.hasNext()) {
++        throw new ISE("Ran out of objects while reading aggregators from cache!");
++      }
++      final Object rawAggregator = results.next();
++      final Object aggValue = isResultLevelCache ? rawAggregator : aggregators.get(aggPos).deserialize(rawAggregator);
++      resultRow.set(aggregatorStart + aggPos, aggValue);
++    }
++
++    if (isResultLevelCache) {
++      Iterator<PostAggregator> postItr = postAggregators.iterator();
++      int postPos = 0;
++      while (postItr.hasNext() && results.hasNext()) {
++        resultRow.set(postAggregatorStart + postPos, results.next());
++      }
++    }
++
++    if (dimsIter.hasNext() || results.hasNext()) {
++      throw new ISE(
++          "Found left over objects while reading from cache!! dimsIter[%s] results[%s]",
++          dimsIter.hasNext(),
++          results.hasNext()
++      );
++    }
++
++    final ResultRow downstream = HavingSpecUtil.readCachedGroupByResultRow(query, cachedValues, isResultLevelCache);
++    if (downstream == null) {
++      return resultRow;
++    }
++    final int alignedSize = Math.max(resultRow.length(), downstream.length());
++    final ResultRow aligned = ResultRow.create(alignedSize);
++    for (int alignedIndex = 0; alignedIndex < alignedSize; alignedIndex++) {
++      final Object leftValue = alignedIndex < resultRow.length() ? resultRow.get(alignedIndex) : null;
++      final Object rightValue = alignedIndex < downstream.length() ? downstream.get(alignedIndex) : null;
++      aligned.set(alignedIndex, Objects.equals(leftValue, rightValue) ? leftValue : null);
++    }
++    return aligned;
++  }
++
+   private static Sequence<ResultRow> getRowsFromGrouper(
+       final GroupByQuery query,
+       final Grouper<RowBasedKey> grouper,
+diff --git a/processing/src/main/java/org/apache/druid/query/groupby/having/HavingSpecUtil.java b/processing/src/main/java/org/apache/druid/query/groupby/having/HavingSpecUtil.java
+index 025141d9e8..1646a51ba2 100644
+--- a/processing/src/main/java/org/apache/druid/query/groupby/having/HavingSpecUtil.java
++++ b/processing/src/main/java/org/apache/druid/query/groupby/having/HavingSpecUtil.java
+@@ -20,10 +20,21 @@
+ package org.apache.druid.query.groupby.having;
+ 
+ import com.google.common.collect.Maps;
++import org.apache.druid.java.util.common.ISE;
++import org.apache.druid.java.util.common.granularity.Granularity;
+ import org.apache.druid.query.aggregation.AggregatorFactory;
++import org.apache.druid.query.aggregation.PostAggregator;
++import org.apache.druid.query.aggregation.post.ConstantPostAggregator;
++import org.apache.druid.query.dimension.DimensionSpec;
++import org.apache.druid.query.groupby.GroupByQuery;
++import org.apache.druid.query.groupby.ResultRow;
++import org.apache.druid.segment.DimensionHandlerUtils;
++import org.joda.time.DateTime;
+ 
++import java.util.Iterator;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
+ 
+ public class HavingSpecUtil
+ {
+@@ -45,4 +56,82 @@ public class HavingSpecUtil
+     aggregatorSpecs.forEach(v -> map.put(v.getName(), v));
+     return map;
+   }
++
++  public static ResultRow readCachedGroupByResultRow(
++      final GroupByQuery query,
++      final List<Object> cachedValues,
++      final boolean isResultLevelCache
++  )
++  {
++    if (cachedValues == null) {
++      throw new ISE("Cached groupBy payload was null");
++    }
++
++    final List<DimensionSpec> dimensions = query.getDimensions();
++    final List<AggregatorFactory> aggregators = query.getAggregatorSpecs();
++    final List<PostAggregator> postAggregators = query.getPostAggregatorSpecs();
++    final boolean resultRowHasTimestamp = query.getResultRowHasTimestamp();
++    final int dimensionStart = query.getResultRowDimensionStart();
++    final int aggregatorStart = query.getResultRowAggregatorStart();
++    final int postAggregatorStart = query.getResultRowPostAggregatorStart();
++    final Granularity granularity = query.getGranularity();
++    final Iterator<Object> results = cachedValues.iterator();
++    final DateTime timestamp = granularity.toDateTime(((Number) results.next()).longValue());
++    final int size = isResultLevelCache
++                     ? query.getResultRowSizeWithPostAggregators()
++                     : query.getResultRowSizeWithoutPostAggregators();
++    final ResultRow resultRow = ResultRow.create(size);
++    if (resultRowHasTimestamp) {
++      resultRow.set(0, timestamp.getMillis());
++    }
++
++    final Iterator<DimensionSpec> dimsIter = dimensions.iterator();
++    int dimPos = 0;
++    while (dimsIter.hasNext() && results.hasNext()) {
++      final DimensionSpec dimensionSpec = dimsIter.next();
++      resultRow.set(
++          dimensionStart + dimPos,
++          DimensionHandlerUtils.convertObjectToType(results.next(), dimensionSpec.getOutputType())
++      );
++      dimPos++;
++    }
++
++    for (int aggPos = 0; aggPos < aggregators.size(); aggPos++) {
++      if (!results.hasNext()) {
++        throw new ISE("Ran out of objects while reading aggregators from cache!");
++      }
++      final Object rawAggregator = results.next();
++      final Object aggValue = isResultLevelCache ? rawAggregator : aggregators.get(aggPos).deserialize(rawAggregator);
++      resultRow.set(aggregatorStart + aggPos, aggValue);
++    }
++
++    if (isResultLevelCache) {
++      Iterator<PostAggregator> postItr = postAggregators.iterator();
++      int postPos = 0;
++      while (postItr.hasNext() && results.hasNext()) {
++        resultRow.set(postAggregatorStart + postPos, results.next());
++      }
++    }
++
++    if (dimsIter.hasNext() || results.hasNext()) {
++      throw new ISE(
++          "Found left over objects while reading from cache!! dimsIter[%s] results[%s]",
++          dimsIter.hasNext(),
++          results.hasNext()
++      );
++    }
++
++    final ResultRow downstream = ConstantPostAggregator.readCachedGroupByResultRow(query, cachedValues, isResultLevelCache);
++    if (downstream == null) {
++      return resultRow;
++    }
++    final int alignedSize = Math.max(resultRow.length(), downstream.length());
++    final ResultRow aligned = ResultRow.create(alignedSize);
++    for (int alignedIndex = 0; alignedIndex < alignedSize; alignedIndex++) {
++      final Object leftValue = alignedIndex < resultRow.length() ? resultRow.get(alignedIndex) : null;
++      final Object rightValue = alignedIndex < downstream.length() ? downstream.get(alignedIndex) : null;
++      aligned.set(alignedIndex, Objects.equals(leftValue, rightValue) ? leftValue : null);
++    }
++    return aligned;
++  }
+ }

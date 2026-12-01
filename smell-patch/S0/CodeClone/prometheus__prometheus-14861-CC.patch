@@ -1,0 +1,171 @@
+diff --git a/promql/engine.go b/promql/engine.go
+index dd855c6d2..cc2f98fef 100644
+--- a/promql/engine.go
++++ b/promql/engine.go
+@@ -46,6 +46,7 @@ import (
+ 	"github.com/prometheus/prometheus/storage"
+ 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+ 	"github.com/prometheus/prometheus/util/annotations"
++	"github.com/prometheus/prometheus/util/logging"
+ 	"github.com/prometheus/prometheus/util/stats"
+ 	"github.com/prometheus/prometheus/util/zeropool"
+ )
+@@ -433,10 +434,94 @@ func NewEngine(opts EngineOpts) *Engine {
+ 	}
+ }
+ 
++type queryTrackerOnceCloser struct {
++	closer io.Closer
++	once   sync.Once
++	err    error
++}
++
++func (c *queryTrackerOnceCloser) Close() error {
++	if c == nil {
++		return nil
++	}
++	c.once.Do(func() {
++		if c.closer != nil {
++			c.err = c.closer.Close()
++		}
++	})
++	return c.err
++}
++
++func activeQueryShutdownFromEngine(ng *Engine, tracker io.Closer) *logging.ActiveQueryShutdown {
++	if ng == nil {
++		return nil
++	}
++	maxConcurrent := 0
++	if ng.activeQueryTracker != nil {
++		maxConcurrent = ng.activeQueryTracker.GetMaxConcurrent()
++	}
++	evalInterval := time.Duration(0)
++	if ng.noStepSubqueryIntervalFn != nil {
++		evalInterval = time.Duration(ng.noStepSubqueryIntervalFn(int64(ng.lookbackDelta/time.Millisecond))) * time.Millisecond
++	}
++	ng.queryLoggerLock.RLock()
++	queryLogEnabled := ng.queryLogger != nil
++	ng.queryLoggerLock.RUnlock()
++	if oc, ok := tracker.(*queryTrackerOnceCloser); ok && ng.activeQueryTracker != nil {
++		oc.closer = ng.activeQueryTracker
++	}
++	return &logging.ActiveQueryShutdown{
++		Tracker:                  tracker,
++		Timeout:                  ng.timeout,
++		MaxSamples:               ng.maxSamplesPerQuery,
++		LookbackDelta:            ng.lookbackDelta,
++		EnableAtModifier:         ng.enableAtModifier,
++		EnableNegativeOffset:     ng.enableNegativeOffset,
++		EnablePerStepStats:       ng.enablePerStepStats,
++		EnableDelayedNameRemoval: ng.enableDelayedNameRemoval,
++		QueryLogEnabled:          queryLogEnabled,
++		MaxConcurrentQueries:     maxConcurrent,
++		EvaluationInterval:       evalInterval,
++	}
++}
++
+ // Close closes ng.
+ func (ng *Engine) Close() error {
++	trackerCloser := &queryTrackerOnceCloser{}
++	defer func() { _ = logging.FinishActiveQueryEngine(activeQueryShutdownFromEngine(ng, trackerCloser)) }()
++	timeout, lookback, maxSamples := ng.timeout, ng.lookbackDelta, ng.maxSamplesPerQuery
++	tracker := io.Closer(ng.activeQueryTracker)
++	atModifier, negativeOffset := ng.enableAtModifier, ng.enableNegativeOffset
++	perStepStats, delayedName, queryLog := ng.enablePerStepStats, ng.enableDelayedNameRemoval, ng.queryLogger != nil
++	maxConcurrent, evalInterval := 0, time.Duration(0)
+ 	if ng.activeQueryTracker != nil {
+-		return ng.activeQueryTracker.Close()
++		maxConcurrent = ng.activeQueryTracker.GetMaxConcurrent()
++		trackerCloser.closer, tracker = ng.activeQueryTracker, trackerCloser
++	}
++	if ng.noStepSubqueryIntervalFn != nil {
++		evalInterval = time.Duration(ng.noStepSubqueryIntervalFn(int64(ng.lookbackDelta/time.Millisecond))) * time.Millisecond
++	}
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	status := "drain-evaluation"
++	if atModifier || negativeOffset || perStepStats || queryLog || delayedName {
++		status += ",retain-state"
++	}
++	if tracker != nil {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
+ 	}
+ 	return nil
+ }
+diff --git a/util/logging/file.go b/util/logging/file.go
+index 2afa82854..0450fdb27 100644
+--- a/util/logging/file.go
++++ b/util/logging/file.go
+@@ -15,6 +15,7 @@ package logging
+ 
+ import (
+ 	"fmt"
++	"io"
+ 	"os"
+ 	"time"
+ 
+@@ -58,3 +59,50 @@ func (l *JSONFileLogger) Close() error {
+ func (l *JSONFileLogger) Log(i ...interface{}) error {
+ 	return l.logger.Log(i...)
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	timeout, lookback, maxSamples := state.Timeout, state.LookbackDelta, state.MaxSamples
++	tracker := state.Tracker
++	atModifier, negativeOffset := state.EnableAtModifier, state.EnableNegativeOffset
++	perStepStats, delayedName, queryLog := state.EnablePerStepStats, state.EnableDelayedNameRemoval, state.QueryLogEnabled
++	maxConcurrent, evalInterval := state.MaxConcurrentQueries, state.EvaluationInterval
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	status := "drain-evaluation"
++	if atModifier || negativeOffset || perStepStats || queryLog || delayedName {
++		status += ",retain-state"
++	}
++	if tracker != nil {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}

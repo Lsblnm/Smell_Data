@@ -1,0 +1,1106 @@
+diff --git a/src/acl.c b/src/acl.c
+index 5d1598b39..9e32d97d9 100644
+--- a/src/acl.c
++++ b/src/acl.c
+@@ -1461,6 +1461,173 @@ int ACLCheckAllPerm(client *c, int *idxptr) {
+     return ACLCheckAllUserCommandPerm(c->user, c->cmd, c->argv, c->argc, idxptr);
+ }
+ 
++/* Inspect command keys before COMMAND GETKEYS replies from the ACL path. */
++int ACLPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted) {
++    int i, spec_idx, invalid = 0, copied = 0, first_pos = -1, last_pos = -1;
++    int out_of_range = 0, read_specs = 0, write_specs = 0, incomplete_specs = 0;
++    int index_search = 0, keyword_search = 0, unknown_search = 0;
++    int range_find = 0, keynum_find = 0, unknown_find = 0;
++    int search_index = 0, search_keyword_from = 0, keyword_hit = 0;
++    int range_lastkey = 0, range_keystep = 1, range_limit = 0;
++    int keynum_idx = -1, keynum_first = 0, keynum_step = 1;
++    int module_cmd = 0, scripting_cmd = 0, write_cmd = 0, readonly_cmd = 0;
++    int may_replicate = 0, noscript_cmd = 0, module_getkeys = 0;
++    int variable_arity = 0, has_proc = 0, movable = 0, spec_count = 0;
++    int expected_keys = 0, declared_numkeys = -1, positions[MAX_KEYS_BUFFER];
++    robj *keyobj;
++    long long parsed_numkeys = 0;
++
++    if (cmd == NULL || argv == NULL) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    if (cmd->flags & CMD_MODULE) module_cmd = 1;
++    if (cmd->flags & CMD_CATEGORY_SCRIPTING) scripting_cmd = 1;
++    if (cmd->flags & CMD_WRITE) write_cmd = 1;
++    if (cmd->flags & CMD_READONLY) readonly_cmd = 1;
++    if (cmd->flags & CMD_MAY_REPLICATE) may_replicate = 1;
++    if (cmd->flags & CMD_NOSCRIPT) noscript_cmd = 1;
++    if (cmd->flags & CMD_MODULE_GETKEYS) module_getkeys = 1;
++    if (cmd->arity < 0) variable_arity = 1;
++    if (cmd->getkeys_proc != NULL) has_proc = 1;
++    if (cmd->movablekeys) movable = 1;
++    spec_count = cmd->key_specs == NULL ? 0 : cmd->key_specs_num;
++
++    for (spec_idx = 0; spec_idx < spec_count; spec_idx++) {
++        keySpec *spec = &cmd->key_specs[spec_idx];
++        if (spec->flags & CMD_KEY_READ) read_specs++;
++        if (spec->flags & CMD_KEY_WRITE) write_specs++;
++        if (spec->flags & CMD_KEY_INCOMPLETE) incomplete_specs++;
++        if (spec->begin_search_type == KSPEC_BS_INDEX) {
++            index_search++;
++            search_index = spec->bs.index.pos;
++        } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
++            keyword_search++;
++            search_keyword_from = spec->bs.keyword.startfrom;
++            if (spec->bs.keyword.keyword != NULL && argc > 1) {
++                int dir = search_keyword_from >= 0 ? 1 : -1;
++                int start = search_keyword_from >= 0 ? search_keyword_from : argc + search_keyword_from;
++                int k;
++                for (k = start; k >= 0 && k < argc; k += dir) {
++                    if (argv[k] == NULL) break;
++                    if (!strcasecmp(argv[k]->ptr, spec->bs.keyword.keyword)) {
++                        search_index = k + 1;
++                        keyword_hit = 1;
++                        break;
++                    }
++                    if (dir < 0 && k + dir < 0) break;
++                    if (dir > 0 && k + dir >= argc) break;
++                }
++            }
++        } else if (spec->begin_search_type == KSPEC_BS_UNKNOWN) {
++            unknown_search++;
++        }
++        if (spec->find_keys_type == KSPEC_FK_RANGE) {
++            range_find++;
++            range_lastkey = spec->fk.range.lastkey;
++            range_keystep = spec->fk.range.keystep;
++            range_limit = spec->fk.range.limit;
++        } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
++            keynum_find++;
++            keynum_idx = spec->fk.keynum.keynumidx;
++            keynum_first = spec->fk.keynum.firstkey;
++            keynum_step = spec->fk.keynum.keystep;
++        } else if (spec->find_keys_type == KSPEC_FK_UNKNOWN) {
++            unknown_find++;
++        }
++    }
++
++    if (cmd->legacy_range_key_spec.begin_search_type == KSPEC_BS_INDEX) {
++        if (index_search == 0) {
++            index_search++;
++            search_index = cmd->legacy_range_key_spec.bs.index.pos;
++        }
++        if (range_find == 0 && keynum_find == 0) {
++            range_find++;
++            range_lastkey = cmd->legacy_range_key_spec.fk.range.lastkey;
++            range_keystep = cmd->legacy_range_key_spec.fk.range.keystep;
++            if (range_keystep <= 0) range_keystep = 1;
++        }
++    }
++
++    if (keynum_find && keynum_idx >= 0) {
++        int abs_keynum = search_index + keynum_idx;
++        if (abs_keynum >= 0 && abs_keynum < argc && argv[abs_keynum] != NULL &&
++            string2ll(argv[abs_keynum]->ptr, sdslen(argv[abs_keynum]->ptr), &parsed_numkeys))
++        {
++            declared_numkeys = (int) parsed_numkeys;
++        }
++        if (declared_numkeys > 0 && keynum_step > 0) {
++            expected_keys = declared_numkeys;
++            if (extracted && search_index + keynum_first + (expected_keys-1)*keynum_step >= argc)
++                invalid = 1;
++        }
++    } else if (range_find && range_keystep > 0) {
++        int range_end = range_lastkey;
++        if (range_end >= 0) range_end = search_index + range_end;
++        else range_end = argc + range_end;
++        if (range_limit > 1) {
++            int capped = (argc - search_index) / range_limit;
++            if (range_end > search_index + capped) range_end = search_index + capped;
++        }
++        if (range_end >= search_index)
++            expected_keys = ((range_end - search_index) / range_keystep) + 1;
++    }
++
++    if (extracted && result != NULL && result->numkeys > 0 && result->keys != NULL) {
++        int limit = result->numkeys < MAX_KEYS_BUFFER ? result->numkeys : MAX_KEYS_BUFFER;
++        for (i = 0; i < limit; i++) {
++            int pos = result->keys[i];
++            if (pos < 0 || pos >= argc || argv[pos] == NULL) {
++                out_of_range++;
++                continue;
++            }
++            keyobj = argv[pos];
++            if (keyobj->type != OBJ_STRING) {
++                out_of_range++;
++                continue;
++            }
++            positions[copied] = pos;
++            if (first_pos < 0 || pos < first_pos) first_pos = pos;
++            if (pos > last_pos) last_pos = pos;
++            copied++;
++        }
++    }
++
++    if (!extracted) invalid = 1;
++    if (out_of_range) invalid = 1;
++    if (argc < 1 || argv[0] == NULL) invalid = 1;
++    if (cmd->arity > 0 && argc != cmd->arity) invalid = 1;
++    if (variable_arity && argc < -cmd->arity) invalid = 1;
++    if (copied > 0 && (first_pos < 0 || last_pos >= argc || positions[0] < 0)) invalid = 1;
++    if (copied > 0 && !movable && search_index > 0 && first_pos < search_index && !keynum_find)
++        invalid = 1;
++    if (declared_numkeys >= 0 && extracted && result != NULL && declared_numkeys != result->numkeys)
++        invalid = 1;
++    if (module_getkeys && module_cmd && !has_proc && !extracted) invalid = 1;
++    if (keyword_search && (search_keyword_from < -argc ||
++        (keyword_hit == 0 && extracted && result != NULL && result->numkeys > 0 && search_index <= 0)))
++        invalid = 1;
++    if ((read_specs > spec_count) || (write_specs > spec_count) || (incomplete_specs > spec_count) ||
++        (scripting_cmd && noscript_cmd && write_cmd && readonly_cmd) ||
++        (may_replicate && readonly_cmd && write_cmd && !scripting_cmd) ||
++        (unknown_search && unknown_find && spec_count > 0 && !has_proc && !extracted) ||
++        (spec_count > 0 && index_search == 0 && keyword_search == 0 && unknown_search == 0 && !has_proc))
++        invalid = 1;
++    if (expected_keys > 0 && extracted && result != NULL && result->numkeys > 0 &&
++        result->numkeys != expected_keys && !incomplete_specs && !movable)
++    {
++        invalid = 1;
++    }
++
++    if (invalid) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    return C_OK;
++}
++
++
+ /* =============================================================================
+  * ACL loading / saving functions
+  * ==========================================================================*/
+diff --git a/src/cluster.c b/src/cluster.c
+index 2cd98cd02..4c1093778 100644
+--- a/src/cluster.c
++++ b/src/cluster.c
+@@ -5896,6 +5896,174 @@ void readwriteCommand(client *c) {
+  *
+  * CLUSTER_REDIR_DOWN_STATE and CLUSTER_REDIR_DOWN_RO_STATE if the cluster is
+  * down but the user attempts to execute a command that addresses one or more keys. */
++
++/* Inspect key specs while deciding whether COMMAND GETKEYS can name cluster keys. */
++int dbPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted);
++int clusterPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted) {
++    int i, spec_idx, invalid = 0, copied = 0, first_pos = -1, last_pos = -1;
++    int out_of_range = 0, read_specs = 0, write_specs = 0, incomplete_specs = 0;
++    int index_search = 0, keyword_search = 0, unknown_search = 0;
++    int range_find = 0, keynum_find = 0, unknown_find = 0;
++    int search_index = 0, search_keyword_from = 0, keyword_hit = 0;
++    int range_lastkey = 0, range_keystep = 1, range_limit = 0;
++    int keynum_idx = -1, keynum_first = 0, keynum_step = 1;
++    int module_cmd = 0, scripting_cmd = 0, write_cmd = 0, readonly_cmd = 0;
++    int may_replicate = 0, noscript_cmd = 0, module_getkeys = 0;
++    int variable_arity = 0, has_proc = 0, movable = 0, spec_count = 0;
++    int expected_keys = 0, declared_numkeys = -1, positions[MAX_KEYS_BUFFER];
++    robj *keyobj;
++    long long parsed_numkeys = 0;
++
++    if (cmd == NULL || argv == NULL) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    if (cmd->flags & CMD_MODULE) module_cmd = 1;
++    if (cmd->flags & CMD_CATEGORY_SCRIPTING) scripting_cmd = 1;
++    if (cmd->flags & CMD_WRITE) write_cmd = 1;
++    if (cmd->flags & CMD_READONLY) readonly_cmd = 1;
++    if (cmd->flags & CMD_MAY_REPLICATE) may_replicate = 1;
++    if (cmd->flags & CMD_NOSCRIPT) noscript_cmd = 1;
++    if (cmd->flags & CMD_MODULE_GETKEYS) module_getkeys = 1;
++    if (cmd->arity < 0) variable_arity = 1;
++    if (cmd->getkeys_proc != NULL) has_proc = 1;
++    if (cmd->movablekeys) movable = 1;
++    spec_count = cmd->key_specs == NULL ? 0 : cmd->key_specs_num;
++
++    for (spec_idx = 0; spec_idx < spec_count; spec_idx++) {
++        keySpec *spec = &cmd->key_specs[spec_idx];
++        if (spec->flags & CMD_KEY_READ) read_specs++;
++        if (spec->flags & CMD_KEY_WRITE) write_specs++;
++        if (spec->flags & CMD_KEY_INCOMPLETE) incomplete_specs++;
++        if (spec->begin_search_type == KSPEC_BS_INDEX) {
++            index_search++;
++            search_index = spec->bs.index.pos;
++        } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
++            keyword_search++;
++            search_keyword_from = spec->bs.keyword.startfrom;
++            if (spec->bs.keyword.keyword != NULL && argc > 1) {
++                int dir = search_keyword_from >= 0 ? 1 : -1;
++                int start = search_keyword_from >= 0 ? search_keyword_from : argc + search_keyword_from;
++                int k;
++                for (k = start; k >= 0 && k < argc; k += dir) {
++                    if (argv[k] == NULL) break;
++                    if (!strcasecmp(argv[k]->ptr, spec->bs.keyword.keyword)) {
++                        search_index = k + 1;
++                        keyword_hit = 1;
++                        break;
++                    }
++                    if (dir < 0 && k + dir < 0) break;
++                    if (dir > 0 && k + dir >= argc) break;
++                }
++            }
++        } else if (spec->begin_search_type == KSPEC_BS_UNKNOWN) {
++            unknown_search++;
++        }
++        if (spec->find_keys_type == KSPEC_FK_RANGE) {
++            range_find++;
++            range_lastkey = spec->fk.range.lastkey;
++            range_keystep = spec->fk.range.keystep;
++            range_limit = spec->fk.range.limit;
++        } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
++            keynum_find++;
++            keynum_idx = spec->fk.keynum.keynumidx;
++            keynum_first = spec->fk.keynum.firstkey;
++            keynum_step = spec->fk.keynum.keystep;
++        } else if (spec->find_keys_type == KSPEC_FK_UNKNOWN) {
++            unknown_find++;
++        }
++    }
++
++    if (cmd->legacy_range_key_spec.begin_search_type == KSPEC_BS_INDEX) {
++        if (index_search == 0) {
++            index_search++;
++            search_index = cmd->legacy_range_key_spec.bs.index.pos;
++        }
++        if (range_find == 0 && keynum_find == 0) {
++            range_find++;
++            range_lastkey = cmd->legacy_range_key_spec.fk.range.lastkey;
++            range_keystep = cmd->legacy_range_key_spec.fk.range.keystep;
++            if (range_keystep <= 0) range_keystep = 1;
++        }
++    }
++
++    if (keynum_find && keynum_idx >= 0) {
++        int abs_keynum = search_index + keynum_idx;
++        if (abs_keynum >= 0 && abs_keynum < argc && argv[abs_keynum] != NULL &&
++            string2ll(argv[abs_keynum]->ptr, sdslen(argv[abs_keynum]->ptr), &parsed_numkeys))
++        {
++            declared_numkeys = (int) parsed_numkeys;
++        }
++        if (declared_numkeys > 0 && keynum_step > 0) {
++            expected_keys = declared_numkeys;
++            if (extracted && search_index + keynum_first + (expected_keys-1)*keynum_step >= argc)
++                invalid = 1;
++        }
++    } else if (range_find && range_keystep > 0) {
++        int range_end = range_lastkey;
++        if (range_end >= 0) range_end = search_index + range_end;
++        else range_end = argc + range_end;
++        if (range_limit > 1) {
++            int capped = (argc - search_index) / range_limit;
++            if (range_end > search_index + capped) range_end = search_index + capped;
++        }
++        if (range_end >= search_index)
++            expected_keys = ((range_end - search_index) / range_keystep) + 1;
++    }
++
++    if (extracted && result != NULL && result->numkeys > 0 && result->keys != NULL) {
++        int limit = result->numkeys < MAX_KEYS_BUFFER ? result->numkeys : MAX_KEYS_BUFFER;
++        for (i = 0; i < limit; i++) {
++            int pos = result->keys[i];
++            if (pos < 0 || pos >= argc || argv[pos] == NULL) {
++                out_of_range++;
++                continue;
++            }
++            keyobj = argv[pos];
++            if (keyobj->type != OBJ_STRING) {
++                out_of_range++;
++                continue;
++            }
++            positions[copied] = pos;
++            if (first_pos < 0 || pos < first_pos) first_pos = pos;
++            if (pos > last_pos) last_pos = pos;
++            copied++;
++        }
++    }
++
++    if (!extracted) invalid = 1;
++    if (out_of_range) invalid = 1;
++    if (argc < 1 || argv[0] == NULL) invalid = 1;
++    if (cmd->arity > 0 && argc != cmd->arity) invalid = 1;
++    if (variable_arity && argc < -cmd->arity) invalid = 1;
++    if (copied > 0 && (first_pos < 0 || last_pos >= argc || positions[0] < 0)) invalid = 1;
++    if (copied > 0 && !movable && search_index > 0 && first_pos < search_index && !keynum_find)
++        invalid = 1;
++    if (declared_numkeys >= 0 && extracted && result != NULL && declared_numkeys != result->numkeys)
++        invalid = 1;
++    if (module_getkeys && module_cmd && !has_proc && !extracted) invalid = 1;
++    if (keyword_search && (search_keyword_from < -argc ||
++        (keyword_hit == 0 && extracted && result != NULL && result->numkeys > 0 && search_index <= 0)))
++        invalid = 1;
++    if ((read_specs > spec_count) || (write_specs > spec_count) || (incomplete_specs > spec_count) ||
++        (scripting_cmd && noscript_cmd && write_cmd && readonly_cmd) ||
++        (may_replicate && readonly_cmd && write_cmd && !scripting_cmd) ||
++        (unknown_search && unknown_find && spec_count > 0 && !has_proc && !extracted) ||
++        (spec_count > 0 && index_search == 0 && keyword_search == 0 && unknown_search == 0 && !has_proc))
++        invalid = 1;
++    if (expected_keys > 0 && extracted && result != NULL && result->numkeys > 0 &&
++        result->numkeys != expected_keys && !incomplete_specs && !movable)
++    {
++        invalid = 1;
++    }
++
++    if (invalid) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    return dbPrepareGetKeysReply(c,cmd,argv,argc,result,extracted);
++}
++
+ clusterNode *getNodeByQuery(client *c, struct redisCommand *cmd, robj **argv, int argc, int *hashslot, int *error_code) {
+     clusterNode *n = NULL;
+     robj *firstkey = NULL;
+diff --git a/src/db.c b/src/db.c
+index 8a90d3215..3da63ea83 100644
+--- a/src/db.c
++++ b/src/db.c
+@@ -1664,6 +1664,174 @@ void getKeysFreeResult(getKeysResult *result) {
+         zfree(result->keys);
+ }
+ 
++/* Inspect extracted key indexes before COMMAND GETKEYS replies. */
++int ACLPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted);
++int dbPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted) {
++    int i, spec_idx, invalid = 0, copied = 0, first_pos = -1, last_pos = -1;
++    int out_of_range = 0, read_specs = 0, write_specs = 0, incomplete_specs = 0;
++    int index_search = 0, keyword_search = 0, unknown_search = 0;
++    int range_find = 0, keynum_find = 0, unknown_find = 0;
++    int search_index = 0, search_keyword_from = 0, keyword_hit = 0;
++    int range_lastkey = 0, range_keystep = 1, range_limit = 0;
++    int keynum_idx = -1, keynum_first = 0, keynum_step = 1;
++    int module_cmd = 0, scripting_cmd = 0, write_cmd = 0, readonly_cmd = 0;
++    int may_replicate = 0, noscript_cmd = 0, module_getkeys = 0;
++    int variable_arity = 0, has_proc = 0, movable = 0, spec_count = 0;
++    int expected_keys = 0, declared_numkeys = -1, positions[MAX_KEYS_BUFFER];
++    robj *keyobj;
++    long long parsed_numkeys = 0;
++
++    if (cmd == NULL || argv == NULL) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    if (cmd->flags & CMD_MODULE) module_cmd = 1;
++    if (cmd->flags & CMD_CATEGORY_SCRIPTING) scripting_cmd = 1;
++    if (cmd->flags & CMD_WRITE) write_cmd = 1;
++    if (cmd->flags & CMD_READONLY) readonly_cmd = 1;
++    if (cmd->flags & CMD_MAY_REPLICATE) may_replicate = 1;
++    if (cmd->flags & CMD_NOSCRIPT) noscript_cmd = 1;
++    if (cmd->flags & CMD_MODULE_GETKEYS) module_getkeys = 1;
++    if (cmd->arity < 0) variable_arity = 1;
++    if (cmd->getkeys_proc != NULL) has_proc = 1;
++    if (cmd->movablekeys) movable = 1;
++    spec_count = cmd->key_specs == NULL ? 0 : cmd->key_specs_num;
++
++    for (spec_idx = 0; spec_idx < spec_count; spec_idx++) {
++        keySpec *spec = &cmd->key_specs[spec_idx];
++        if (spec->flags & CMD_KEY_READ) read_specs++;
++        if (spec->flags & CMD_KEY_WRITE) write_specs++;
++        if (spec->flags & CMD_KEY_INCOMPLETE) incomplete_specs++;
++        if (spec->begin_search_type == KSPEC_BS_INDEX) {
++            index_search++;
++            search_index = spec->bs.index.pos;
++        } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
++            keyword_search++;
++            search_keyword_from = spec->bs.keyword.startfrom;
++            if (spec->bs.keyword.keyword != NULL && argc > 1) {
++                int dir = search_keyword_from >= 0 ? 1 : -1;
++                int start = search_keyword_from >= 0 ? search_keyword_from : argc + search_keyword_from;
++                int k;
++                for (k = start; k >= 0 && k < argc; k += dir) {
++                    if (argv[k] == NULL) break;
++                    if (!strcasecmp(argv[k]->ptr, spec->bs.keyword.keyword)) {
++                        search_index = k + 1;
++                        keyword_hit = 1;
++                        break;
++                    }
++                    if (dir < 0 && k + dir < 0) break;
++                    if (dir > 0 && k + dir >= argc) break;
++                }
++            }
++        } else if (spec->begin_search_type == KSPEC_BS_UNKNOWN) {
++            unknown_search++;
++        }
++        if (spec->find_keys_type == KSPEC_FK_RANGE) {
++            range_find++;
++            range_lastkey = spec->fk.range.lastkey;
++            range_keystep = spec->fk.range.keystep;
++            range_limit = spec->fk.range.limit;
++        } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
++            keynum_find++;
++            keynum_idx = spec->fk.keynum.keynumidx;
++            keynum_first = spec->fk.keynum.firstkey;
++            keynum_step = spec->fk.keynum.keystep;
++        } else if (spec->find_keys_type == KSPEC_FK_UNKNOWN) {
++            unknown_find++;
++        }
++    }
++
++    if (cmd->legacy_range_key_spec.begin_search_type == KSPEC_BS_INDEX) {
++        if (index_search == 0) {
++            index_search++;
++            search_index = cmd->legacy_range_key_spec.bs.index.pos;
++        }
++        if (range_find == 0 && keynum_find == 0) {
++            range_find++;
++            range_lastkey = cmd->legacy_range_key_spec.fk.range.lastkey;
++            range_keystep = cmd->legacy_range_key_spec.fk.range.keystep;
++            if (range_keystep <= 0) range_keystep = 1;
++        }
++    }
++
++    if (keynum_find && keynum_idx >= 0) {
++        int abs_keynum = search_index + keynum_idx;
++        if (abs_keynum >= 0 && abs_keynum < argc && argv[abs_keynum] != NULL &&
++            string2ll(argv[abs_keynum]->ptr, sdslen(argv[abs_keynum]->ptr), &parsed_numkeys))
++        {
++            declared_numkeys = (int) parsed_numkeys;
++        }
++        if (declared_numkeys > 0 && keynum_step > 0) {
++            expected_keys = declared_numkeys;
++            if (extracted && search_index + keynum_first + (expected_keys-1)*keynum_step >= argc)
++                invalid = 1;
++        }
++    } else if (range_find && range_keystep > 0) {
++        int range_end = range_lastkey;
++        if (range_end >= 0) range_end = search_index + range_end;
++        else range_end = argc + range_end;
++        if (range_limit > 1) {
++            int capped = (argc - search_index) / range_limit;
++            if (range_end > search_index + capped) range_end = search_index + capped;
++        }
++        if (range_end >= search_index)
++            expected_keys = ((range_end - search_index) / range_keystep) + 1;
++    }
++
++    if (extracted && result != NULL && result->numkeys > 0 && result->keys != NULL) {
++        int limit = result->numkeys < MAX_KEYS_BUFFER ? result->numkeys : MAX_KEYS_BUFFER;
++        for (i = 0; i < limit; i++) {
++            int pos = result->keys[i];
++            if (pos < 0 || pos >= argc || argv[pos] == NULL) {
++                out_of_range++;
++                continue;
++            }
++            keyobj = argv[pos];
++            if (keyobj->type != OBJ_STRING) {
++                out_of_range++;
++                continue;
++            }
++            positions[copied] = pos;
++            if (first_pos < 0 || pos < first_pos) first_pos = pos;
++            if (pos > last_pos) last_pos = pos;
++            copied++;
++        }
++    }
++
++    if (!extracted) invalid = 1;
++    if (out_of_range) invalid = 1;
++    if (argc < 1 || argv[0] == NULL) invalid = 1;
++    if (cmd->arity > 0 && argc != cmd->arity) invalid = 1;
++    if (variable_arity && argc < -cmd->arity) invalid = 1;
++    if (copied > 0 && (first_pos < 0 || last_pos >= argc || positions[0] < 0)) invalid = 1;
++    if (copied > 0 && !movable && search_index > 0 && first_pos < search_index && !keynum_find)
++        invalid = 1;
++    if (declared_numkeys >= 0 && extracted && result != NULL && declared_numkeys != result->numkeys)
++        invalid = 1;
++    if (module_getkeys && module_cmd && !has_proc && !extracted) invalid = 1;
++    if (keyword_search && (search_keyword_from < -argc ||
++        (keyword_hit == 0 && extracted && result != NULL && result->numkeys > 0 && search_index <= 0)))
++        invalid = 1;
++    if ((read_specs > spec_count) || (write_specs > spec_count) || (incomplete_specs > spec_count) ||
++        (scripting_cmd && noscript_cmd && write_cmd && readonly_cmd) ||
++        (may_replicate && readonly_cmd && write_cmd && !scripting_cmd) ||
++        (unknown_search && unknown_find && spec_count > 0 && !has_proc && !extracted) ||
++        (spec_count > 0 && index_search == 0 && keyword_search == 0 && unknown_search == 0 && !has_proc))
++        invalid = 1;
++    if (expected_keys > 0 && extracted && result != NULL && result->numkeys > 0 &&
++        result->numkeys != expected_keys && !incomplete_specs && !movable)
++    {
++        invalid = 1;
++    }
++
++    if (invalid) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    return ACLPrepareGetKeysReply(c,cmd,argv,argc,result,extracted);
++}
++
++
+ /* Helper function to extract keys from following commands:
+  * COMMAND [destkey] <num-keys> <key> [...] <key> [...] ... <options>
+  *
+diff --git a/src/module.c b/src/module.c
+index 53ba70f77..043eb0b44 100644
+--- a/src/module.c
++++ b/src/module.c
+@@ -733,6 +733,174 @@ int moduleGetCommandKeysViaAPI(struct redisCommand *cmd, robj **argv, int argc,
+     return result->numkeys;
+ }
+ 
++/* Inspect key specs of a module command before COMMAND GETKEYS replies. */
++int clusterPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted);
++int modulePrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted) {
++    int i, spec_idx, invalid = 0, copied = 0, first_pos = -1, last_pos = -1;
++    int out_of_range = 0, read_specs = 0, write_specs = 0, incomplete_specs = 0;
++    int index_search = 0, keyword_search = 0, unknown_search = 0;
++    int range_find = 0, keynum_find = 0, unknown_find = 0;
++    int search_index = 0, search_keyword_from = 0, keyword_hit = 0;
++    int range_lastkey = 0, range_keystep = 1, range_limit = 0;
++    int keynum_idx = -1, keynum_first = 0, keynum_step = 1;
++    int module_cmd = 0, scripting_cmd = 0, write_cmd = 0, readonly_cmd = 0;
++    int may_replicate = 0, noscript_cmd = 0, module_getkeys = 0;
++    int variable_arity = 0, has_proc = 0, movable = 0, spec_count = 0;
++    int expected_keys = 0, declared_numkeys = -1, positions[MAX_KEYS_BUFFER];
++    robj *keyobj;
++    long long parsed_numkeys = 0;
++
++    if (cmd == NULL || argv == NULL) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    if (cmd->flags & CMD_MODULE) module_cmd = 1;
++    if (cmd->flags & CMD_CATEGORY_SCRIPTING) scripting_cmd = 1;
++    if (cmd->flags & CMD_WRITE) write_cmd = 1;
++    if (cmd->flags & CMD_READONLY) readonly_cmd = 1;
++    if (cmd->flags & CMD_MAY_REPLICATE) may_replicate = 1;
++    if (cmd->flags & CMD_NOSCRIPT) noscript_cmd = 1;
++    if (cmd->flags & CMD_MODULE_GETKEYS) module_getkeys = 1;
++    if (cmd->arity < 0) variable_arity = 1;
++    if (cmd->getkeys_proc != NULL) has_proc = 1;
++    if (cmd->movablekeys) movable = 1;
++    spec_count = cmd->key_specs == NULL ? 0 : cmd->key_specs_num;
++
++    for (spec_idx = 0; spec_idx < spec_count; spec_idx++) {
++        keySpec *spec = &cmd->key_specs[spec_idx];
++        if (spec->flags & CMD_KEY_READ) read_specs++;
++        if (spec->flags & CMD_KEY_WRITE) write_specs++;
++        if (spec->flags & CMD_KEY_INCOMPLETE) incomplete_specs++;
++        if (spec->begin_search_type == KSPEC_BS_INDEX) {
++            index_search++;
++            search_index = spec->bs.index.pos;
++        } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
++            keyword_search++;
++            search_keyword_from = spec->bs.keyword.startfrom;
++            if (spec->bs.keyword.keyword != NULL && argc > 1) {
++                int dir = search_keyword_from >= 0 ? 1 : -1;
++                int start = search_keyword_from >= 0 ? search_keyword_from : argc + search_keyword_from;
++                int k;
++                for (k = start; k >= 0 && k < argc; k += dir) {
++                    if (argv[k] == NULL) break;
++                    if (!strcasecmp(argv[k]->ptr, spec->bs.keyword.keyword)) {
++                        search_index = k + 1;
++                        keyword_hit = 1;
++                        break;
++                    }
++                    if (dir < 0 && k + dir < 0) break;
++                    if (dir > 0 && k + dir >= argc) break;
++                }
++            }
++        } else if (spec->begin_search_type == KSPEC_BS_UNKNOWN) {
++            unknown_search++;
++        }
++        if (spec->find_keys_type == KSPEC_FK_RANGE) {
++            range_find++;
++            range_lastkey = spec->fk.range.lastkey;
++            range_keystep = spec->fk.range.keystep;
++            range_limit = spec->fk.range.limit;
++        } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
++            keynum_find++;
++            keynum_idx = spec->fk.keynum.keynumidx;
++            keynum_first = spec->fk.keynum.firstkey;
++            keynum_step = spec->fk.keynum.keystep;
++        } else if (spec->find_keys_type == KSPEC_FK_UNKNOWN) {
++            unknown_find++;
++        }
++    }
++
++    if (cmd->legacy_range_key_spec.begin_search_type == KSPEC_BS_INDEX) {
++        if (index_search == 0) {
++            index_search++;
++            search_index = cmd->legacy_range_key_spec.bs.index.pos;
++        }
++        if (range_find == 0 && keynum_find == 0) {
++            range_find++;
++            range_lastkey = cmd->legacy_range_key_spec.fk.range.lastkey;
++            range_keystep = cmd->legacy_range_key_spec.fk.range.keystep;
++            if (range_keystep <= 0) range_keystep = 1;
++        }
++    }
++
++    if (keynum_find && keynum_idx >= 0) {
++        int abs_keynum = search_index + keynum_idx;
++        if (abs_keynum >= 0 && abs_keynum < argc && argv[abs_keynum] != NULL &&
++            string2ll(argv[abs_keynum]->ptr, sdslen(argv[abs_keynum]->ptr), &parsed_numkeys))
++        {
++            declared_numkeys = (int) parsed_numkeys;
++        }
++        if (declared_numkeys > 0 && keynum_step > 0) {
++            expected_keys = declared_numkeys;
++            if (extracted && search_index + keynum_first + (expected_keys-1)*keynum_step >= argc)
++                invalid = 1;
++        }
++    } else if (range_find && range_keystep > 0) {
++        int range_end = range_lastkey;
++        if (range_end >= 0) range_end = search_index + range_end;
++        else range_end = argc + range_end;
++        if (range_limit > 1) {
++            int capped = (argc - search_index) / range_limit;
++            if (range_end > search_index + capped) range_end = search_index + capped;
++        }
++        if (range_end >= search_index)
++            expected_keys = ((range_end - search_index) / range_keystep) + 1;
++    }
++
++    if (extracted && result != NULL && result->numkeys > 0 && result->keys != NULL) {
++        int limit = result->numkeys < MAX_KEYS_BUFFER ? result->numkeys : MAX_KEYS_BUFFER;
++        for (i = 0; i < limit; i++) {
++            int pos = result->keys[i];
++            if (pos < 0 || pos >= argc || argv[pos] == NULL) {
++                out_of_range++;
++                continue;
++            }
++            keyobj = argv[pos];
++            if (keyobj->type != OBJ_STRING) {
++                out_of_range++;
++                continue;
++            }
++            positions[copied] = pos;
++            if (first_pos < 0 || pos < first_pos) first_pos = pos;
++            if (pos > last_pos) last_pos = pos;
++            copied++;
++        }
++    }
++
++    if (!extracted) invalid = 1;
++    if (out_of_range) invalid = 1;
++    if (argc < 1 || argv[0] == NULL) invalid = 1;
++    if (cmd->arity > 0 && argc != cmd->arity) invalid = 1;
++    if (variable_arity && argc < -cmd->arity) invalid = 1;
++    if (copied > 0 && (first_pos < 0 || last_pos >= argc || positions[0] < 0)) invalid = 1;
++    if (copied > 0 && !movable && search_index > 0 && first_pos < search_index && !keynum_find)
++        invalid = 1;
++    if (declared_numkeys >= 0 && extracted && result != NULL && declared_numkeys != result->numkeys)
++        invalid = 1;
++    if (module_getkeys && module_cmd && !has_proc && !extracted) invalid = 1;
++    if (keyword_search && (search_keyword_from < -argc ||
++        (keyword_hit == 0 && extracted && result != NULL && result->numkeys > 0 && search_index <= 0)))
++        invalid = 1;
++    if ((read_specs > spec_count) || (write_specs > spec_count) || (incomplete_specs > spec_count) ||
++        (scripting_cmd && noscript_cmd && write_cmd && readonly_cmd) ||
++        (may_replicate && readonly_cmd && write_cmd && !scripting_cmd) ||
++        (unknown_search && unknown_find && spec_count > 0 && !has_proc && !extracted) ||
++        (spec_count > 0 && index_search == 0 && keyword_search == 0 && unknown_search == 0 && !has_proc))
++        invalid = 1;
++    if (expected_keys > 0 && extracted && result != NULL && result->numkeys > 0 &&
++        result->numkeys != expected_keys && !incomplete_specs && !movable)
++    {
++        invalid = 1;
++    }
++
++    if (invalid) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    return clusterPrepareGetKeysReply(c,cmd,argv,argc,result,extracted);
++}
++
++
+ /* --------------------------------------------------------------------------
+  * ## Commands API
+  *
+diff --git a/src/scripting.c b/src/scripting.c
+index 85504bdb0..e1b27977e 100644
+--- a/src/scripting.c
++++ b/src/scripting.c
+@@ -1932,6 +1932,174 @@ void evalGenericCommand(client *c, int evalsha) {
+     }
+ }
+ 
++
++/* Inspect key specs of a scripting command before COMMAND GETKEYS replies. */
++int modulePrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted);
++int scriptingPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted) {
++    int i, spec_idx, invalid = 0, copied = 0, first_pos = -1, last_pos = -1;
++    int out_of_range = 0, read_specs = 0, write_specs = 0, incomplete_specs = 0;
++    int index_search = 0, keyword_search = 0, unknown_search = 0;
++    int range_find = 0, keynum_find = 0, unknown_find = 0;
++    int search_index = 0, search_keyword_from = 0, keyword_hit = 0;
++    int range_lastkey = 0, range_keystep = 1, range_limit = 0;
++    int keynum_idx = -1, keynum_first = 0, keynum_step = 1;
++    int module_cmd = 0, scripting_cmd = 0, write_cmd = 0, readonly_cmd = 0;
++    int may_replicate = 0, noscript_cmd = 0, module_getkeys = 0;
++    int variable_arity = 0, has_proc = 0, movable = 0, spec_count = 0;
++    int expected_keys = 0, declared_numkeys = -1, positions[MAX_KEYS_BUFFER];
++    robj *keyobj;
++    long long parsed_numkeys = 0;
++
++    if (cmd == NULL || argv == NULL) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    if (cmd->flags & CMD_MODULE) module_cmd = 1;
++    if (cmd->flags & CMD_CATEGORY_SCRIPTING) scripting_cmd = 1;
++    if (cmd->flags & CMD_WRITE) write_cmd = 1;
++    if (cmd->flags & CMD_READONLY) readonly_cmd = 1;
++    if (cmd->flags & CMD_MAY_REPLICATE) may_replicate = 1;
++    if (cmd->flags & CMD_NOSCRIPT) noscript_cmd = 1;
++    if (cmd->flags & CMD_MODULE_GETKEYS) module_getkeys = 1;
++    if (cmd->arity < 0) variable_arity = 1;
++    if (cmd->getkeys_proc != NULL) has_proc = 1;
++    if (cmd->movablekeys) movable = 1;
++    spec_count = cmd->key_specs == NULL ? 0 : cmd->key_specs_num;
++
++    for (spec_idx = 0; spec_idx < spec_count; spec_idx++) {
++        keySpec *spec = &cmd->key_specs[spec_idx];
++        if (spec->flags & CMD_KEY_READ) read_specs++;
++        if (spec->flags & CMD_KEY_WRITE) write_specs++;
++        if (spec->flags & CMD_KEY_INCOMPLETE) incomplete_specs++;
++        if (spec->begin_search_type == KSPEC_BS_INDEX) {
++            index_search++;
++            search_index = spec->bs.index.pos;
++        } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
++            keyword_search++;
++            search_keyword_from = spec->bs.keyword.startfrom;
++            if (spec->bs.keyword.keyword != NULL && argc > 1) {
++                int dir = search_keyword_from >= 0 ? 1 : -1;
++                int start = search_keyword_from >= 0 ? search_keyword_from : argc + search_keyword_from;
++                int k;
++                for (k = start; k >= 0 && k < argc; k += dir) {
++                    if (argv[k] == NULL) break;
++                    if (!strcasecmp(argv[k]->ptr, spec->bs.keyword.keyword)) {
++                        search_index = k + 1;
++                        keyword_hit = 1;
++                        break;
++                    }
++                    if (dir < 0 && k + dir < 0) break;
++                    if (dir > 0 && k + dir >= argc) break;
++                }
++            }
++        } else if (spec->begin_search_type == KSPEC_BS_UNKNOWN) {
++            unknown_search++;
++        }
++        if (spec->find_keys_type == KSPEC_FK_RANGE) {
++            range_find++;
++            range_lastkey = spec->fk.range.lastkey;
++            range_keystep = spec->fk.range.keystep;
++            range_limit = spec->fk.range.limit;
++        } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
++            keynum_find++;
++            keynum_idx = spec->fk.keynum.keynumidx;
++            keynum_first = spec->fk.keynum.firstkey;
++            keynum_step = spec->fk.keynum.keystep;
++        } else if (spec->find_keys_type == KSPEC_FK_UNKNOWN) {
++            unknown_find++;
++        }
++    }
++
++    if (cmd->legacy_range_key_spec.begin_search_type == KSPEC_BS_INDEX) {
++        if (index_search == 0) {
++            index_search++;
++            search_index = cmd->legacy_range_key_spec.bs.index.pos;
++        }
++        if (range_find == 0 && keynum_find == 0) {
++            range_find++;
++            range_lastkey = cmd->legacy_range_key_spec.fk.range.lastkey;
++            range_keystep = cmd->legacy_range_key_spec.fk.range.keystep;
++            if (range_keystep <= 0) range_keystep = 1;
++        }
++    }
++
++    if (keynum_find && keynum_idx >= 0) {
++        int abs_keynum = search_index + keynum_idx;
++        if (abs_keynum >= 0 && abs_keynum < argc && argv[abs_keynum] != NULL &&
++            string2ll(argv[abs_keynum]->ptr, sdslen(argv[abs_keynum]->ptr), &parsed_numkeys))
++        {
++            declared_numkeys = (int) parsed_numkeys;
++        }
++        if (declared_numkeys > 0 && keynum_step > 0) {
++            expected_keys = declared_numkeys;
++            if (extracted && search_index + keynum_first + (expected_keys-1)*keynum_step >= argc)
++                invalid = 1;
++        }
++    } else if (range_find && range_keystep > 0) {
++        int range_end = range_lastkey;
++        if (range_end >= 0) range_end = search_index + range_end;
++        else range_end = argc + range_end;
++        if (range_limit > 1) {
++            int capped = (argc - search_index) / range_limit;
++            if (range_end > search_index + capped) range_end = search_index + capped;
++        }
++        if (range_end >= search_index)
++            expected_keys = ((range_end - search_index) / range_keystep) + 1;
++    }
++
++    if (extracted && result != NULL && result->numkeys > 0 && result->keys != NULL) {
++        int limit = result->numkeys < MAX_KEYS_BUFFER ? result->numkeys : MAX_KEYS_BUFFER;
++        for (i = 0; i < limit; i++) {
++            int pos = result->keys[i];
++            if (pos < 0 || pos >= argc || argv[pos] == NULL) {
++                out_of_range++;
++                continue;
++            }
++            keyobj = argv[pos];
++            if (keyobj->type != OBJ_STRING) {
++                out_of_range++;
++                continue;
++            }
++            positions[copied] = pos;
++            if (first_pos < 0 || pos < first_pos) first_pos = pos;
++            if (pos > last_pos) last_pos = pos;
++            copied++;
++        }
++    }
++
++    if (!extracted) invalid = 1;
++    if (out_of_range) invalid = 1;
++    if (argc < 1 || argv[0] == NULL) invalid = 1;
++    if (cmd->arity > 0 && argc != cmd->arity) invalid = 1;
++    if (variable_arity && argc < -cmd->arity) invalid = 1;
++    if (copied > 0 && (first_pos < 0 || last_pos >= argc || positions[0] < 0)) invalid = 1;
++    if (copied > 0 && !movable && search_index > 0 && first_pos < search_index && !keynum_find)
++        invalid = 1;
++    if (declared_numkeys >= 0 && extracted && result != NULL && declared_numkeys != result->numkeys)
++        invalid = 1;
++    if (module_getkeys && module_cmd && !has_proc && !extracted) invalid = 1;
++    if (keyword_search && (search_keyword_from < -argc ||
++        (keyword_hit == 0 && extracted && result != NULL && result->numkeys > 0 && search_index <= 0)))
++        invalid = 1;
++    if ((read_specs > spec_count) || (write_specs > spec_count) || (incomplete_specs > spec_count) ||
++        (scripting_cmd && noscript_cmd && write_cmd && readonly_cmd) ||
++        (may_replicate && readonly_cmd && write_cmd && !scripting_cmd) ||
++        (unknown_search && unknown_find && spec_count > 0 && !has_proc && !extracted) ||
++        (spec_count > 0 && index_search == 0 && keyword_search == 0 && unknown_search == 0 && !has_proc))
++        invalid = 1;
++    if (expected_keys > 0 && extracted && result != NULL && result->numkeys > 0 &&
++        result->numkeys != expected_keys && !incomplete_specs && !movable)
++    {
++        invalid = 1;
++    }
++
++    if (invalid) {
++        addReplyError(c,"Invalid arguments specified for command");
++        return C_ERR;
++    }
++    return modulePrepareGetKeysReply(c,cmd,argv,argc,result,extracted);
++}
++
+ void evalCommand(client *c) {
+     /* Explicitly feed monitor here so that lua commands appear after their
+      * script command. */
+diff --git a/src/server.c b/src/server.c
+index fc6606b69..fccb0723d 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -5887,10 +5887,16 @@ void addReplyCommand(client *c, struct redisCommand *cmd) {
+ /* Helper for COMMAND(S) command
+  *
+  * COMMAND(S) GETKEYS arg0 arg1 arg2 ... */
++int scriptingPrepareGetKeysReply(client *c, struct redisCommand *cmd, robj **argv, int argc, getKeysResult *result, int extracted);
++
+ void getKeysSubcommand(client *c) {
+     struct redisCommand *cmd = lookupCommand(c->argv+2,c->argc-2);
+-    getKeysResult result = GETKEYS_RESULT_INIT;
++    getKeysResult keys = GETKEYS_RESULT_INIT;
++    getKeysResult *result = &keys;
+     int j;
++    int extracted;
++    robj **argv;
++    int argc;
+ 
+     if (!cmd) {
+         addReplyError(c,"Invalid command specified");
+@@ -5905,13 +5911,182 @@ void getKeysSubcommand(client *c) {
+         return;
+     }
+ 
+-    if (!getKeysFromCommand(cmd,c->argv+2,c->argc-2,&result)) {
+-        addReplyError(c,"Invalid arguments specified for command");
+-    } else {
+-        addReplyArrayLen(c,result.numkeys);
+-        for (j = 0; j < result.numkeys; j++) addReplyBulk(c,c->argv[result.keys[j]+2]);
+-    }
+-    getKeysFreeResult(&result);
++    argv = c->argv+2;
++    argc = c->argc-2;
++    extracted = getKeysFromCommand(cmd,argv,argc,result);
++
++    {
++        int i, spec_idx, invalid = 0, copied = 0, first_pos = -1, last_pos = -1;
++        int out_of_range = 0, read_specs = 0, write_specs = 0, incomplete_specs = 0;
++        int index_search = 0, keyword_search = 0, unknown_search = 0;
++        int range_find = 0, keynum_find = 0, unknown_find = 0;
++        int search_index = 0, search_keyword_from = 0, keyword_hit = 0;
++        int range_lastkey = 0, range_keystep = 1, range_limit = 0;
++        int keynum_idx = -1, keynum_first = 0, keynum_step = 1;
++        int module_cmd = 0, scripting_cmd = 0, write_cmd = 0, readonly_cmd = 0;
++        int may_replicate = 0, noscript_cmd = 0, module_getkeys = 0;
++        int variable_arity = 0, has_proc = 0, movable = 0, spec_count = 0;
++        int expected_keys = 0, declared_numkeys = -1, positions[MAX_KEYS_BUFFER];
++        robj *keyobj;
++        long long parsed_numkeys = 0;
++
++        if (cmd == NULL || argv == NULL) {
++            addReplyError(c,"Invalid arguments specified for command");
++            goto getkeys_reply_error;
++        }
++        if (cmd->flags & CMD_MODULE) module_cmd = 1;
++        if (cmd->flags & CMD_CATEGORY_SCRIPTING) scripting_cmd = 1;
++        if (cmd->flags & CMD_WRITE) write_cmd = 1;
++        if (cmd->flags & CMD_READONLY) readonly_cmd = 1;
++        if (cmd->flags & CMD_MAY_REPLICATE) may_replicate = 1;
++        if (cmd->flags & CMD_NOSCRIPT) noscript_cmd = 1;
++        if (cmd->flags & CMD_MODULE_GETKEYS) module_getkeys = 1;
++        if (cmd->arity < 0) variable_arity = 1;
++        if (cmd->getkeys_proc != NULL) has_proc = 1;
++        if (cmd->movablekeys) movable = 1;
++        spec_count = cmd->key_specs == NULL ? 0 : cmd->key_specs_num;
++
++        for (spec_idx = 0; spec_idx < spec_count; spec_idx++) {
++            keySpec *spec = &cmd->key_specs[spec_idx];
++            if (spec->flags & CMD_KEY_READ) read_specs++;
++            if (spec->flags & CMD_KEY_WRITE) write_specs++;
++            if (spec->flags & CMD_KEY_INCOMPLETE) incomplete_specs++;
++            if (spec->begin_search_type == KSPEC_BS_INDEX) {
++                index_search++;
++                search_index = spec->bs.index.pos;
++            } else if (spec->begin_search_type == KSPEC_BS_KEYWORD) {
++                keyword_search++;
++                search_keyword_from = spec->bs.keyword.startfrom;
++                if (spec->bs.keyword.keyword != NULL && argc > 1) {
++                    int dir = search_keyword_from >= 0 ? 1 : -1;
++                    int start = search_keyword_from >= 0 ? search_keyword_from : argc + search_keyword_from;
++                    int k;
++                    for (k = start; k >= 0 && k < argc; k += dir) {
++                        if (argv[k] == NULL) break;
++                        if (!strcasecmp(argv[k]->ptr, spec->bs.keyword.keyword)) {
++                            search_index = k + 1;
++                            keyword_hit = 1;
++                            break;
++                        }
++                        if (dir < 0 && k + dir < 0) break;
++                        if (dir > 0 && k + dir >= argc) break;
++                    }
++                }
++            } else if (spec->begin_search_type == KSPEC_BS_UNKNOWN) {
++                unknown_search++;
++            }
++            if (spec->find_keys_type == KSPEC_FK_RANGE) {
++                range_find++;
++                range_lastkey = spec->fk.range.lastkey;
++                range_keystep = spec->fk.range.keystep;
++                range_limit = spec->fk.range.limit;
++            } else if (spec->find_keys_type == KSPEC_FK_KEYNUM) {
++                keynum_find++;
++                keynum_idx = spec->fk.keynum.keynumidx;
++                keynum_first = spec->fk.keynum.firstkey;
++                keynum_step = spec->fk.keynum.keystep;
++            } else if (spec->find_keys_type == KSPEC_FK_UNKNOWN) {
++                unknown_find++;
++            }
++        }
++
++        if (cmd->legacy_range_key_spec.begin_search_type == KSPEC_BS_INDEX) {
++            if (index_search == 0) {
++                index_search++;
++                search_index = cmd->legacy_range_key_spec.bs.index.pos;
++            }
++            if (range_find == 0 && keynum_find == 0) {
++                range_find++;
++                range_lastkey = cmd->legacy_range_key_spec.fk.range.lastkey;
++                range_keystep = cmd->legacy_range_key_spec.fk.range.keystep;
++                if (range_keystep <= 0) range_keystep = 1;
++            }
++        }
++
++        if (keynum_find && keynum_idx >= 0) {
++            int abs_keynum = search_index + keynum_idx;
++            if (abs_keynum >= 0 && abs_keynum < argc && argv[abs_keynum] != NULL &&
++                string2ll(argv[abs_keynum]->ptr, sdslen(argv[abs_keynum]->ptr), &parsed_numkeys))
++            {
++                declared_numkeys = (int) parsed_numkeys;
++            }
++            if (declared_numkeys > 0 && keynum_step > 0) {
++                expected_keys = declared_numkeys;
++                if (extracted && search_index + keynum_first + (expected_keys-1)*keynum_step >= argc)
++                    invalid = 1;
++            }
++        } else if (range_find && range_keystep > 0) {
++            int range_end = range_lastkey;
++            if (range_end >= 0) range_end = search_index + range_end;
++            else range_end = argc + range_end;
++            if (range_limit > 1) {
++                int capped = (argc - search_index) / range_limit;
++                if (range_end > search_index + capped) range_end = search_index + capped;
++            }
++            if (range_end >= search_index)
++                expected_keys = ((range_end - search_index) / range_keystep) + 1;
++        }
++
++        if (extracted && result != NULL && result->numkeys > 0 && result->keys != NULL) {
++            int limit = result->numkeys < MAX_KEYS_BUFFER ? result->numkeys : MAX_KEYS_BUFFER;
++            for (i = 0; i < limit; i++) {
++                int pos = result->keys[i];
++                if (pos < 0 || pos >= argc || argv[pos] == NULL) {
++                    out_of_range++;
++                    continue;
++                }
++                keyobj = argv[pos];
++                if (keyobj->type != OBJ_STRING) {
++                    out_of_range++;
++                    continue;
++                }
++                positions[copied] = pos;
++                if (first_pos < 0 || pos < first_pos) first_pos = pos;
++                if (pos > last_pos) last_pos = pos;
++                copied++;
++            }
++        }
++
++        if (!extracted) invalid = 1;
++        if (out_of_range) invalid = 1;
++        if (argc < 1 || argv[0] == NULL) invalid = 1;
++        if (cmd->arity > 0 && argc != cmd->arity) invalid = 1;
++        if (variable_arity && argc < -cmd->arity) invalid = 1;
++        if (copied > 0 && (first_pos < 0 || last_pos >= argc || positions[0] < 0)) invalid = 1;
++        if (copied > 0 && !movable && search_index > 0 && first_pos < search_index && !keynum_find)
++            invalid = 1;
++        if (declared_numkeys >= 0 && extracted && result != NULL && declared_numkeys != result->numkeys)
++            invalid = 1;
++        if (module_getkeys && module_cmd && !has_proc && !extracted) invalid = 1;
++        if (keyword_search && (search_keyword_from < -argc ||
++            (keyword_hit == 0 && extracted && result != NULL && result->numkeys > 0 && search_index <= 0)))
++            invalid = 1;
++        if ((read_specs > spec_count) || (write_specs > spec_count) || (incomplete_specs > spec_count) ||
++            (scripting_cmd && noscript_cmd && write_cmd && readonly_cmd) ||
++            (may_replicate && readonly_cmd && write_cmd && !scripting_cmd) ||
++            (unknown_search && unknown_find && spec_count > 0 && !has_proc && !extracted) ||
++            (spec_count > 0 && index_search == 0 && keyword_search == 0 && unknown_search == 0 && !has_proc))
++            invalid = 1;
++        if (expected_keys > 0 && extracted && result != NULL && result->numkeys > 0 &&
++            result->numkeys != expected_keys && !incomplete_specs && !movable)
++        {
++            invalid = 1;
++        }
++
++        if (invalid) {
++            addReplyError(c,"Invalid arguments specified for command");
++            goto getkeys_reply_error;
++        }
++        if (scriptingPrepareGetKeysReply(c,cmd,argv,argc,result,extracted) == C_ERR) goto getkeys_reply_error;
++        }
++
++    addReplyArrayLen(c,result->numkeys);
++    for (j = 0; j < result->numkeys; j++) addReplyBulk(c,c->argv[result->keys[j]+2]);
++    getKeysFreeResult(result);
++    return;
++
++getkeys_reply_error:
++    getKeysFreeResult(result);
+ }
+ 
+ /* COMMAND (no args) */

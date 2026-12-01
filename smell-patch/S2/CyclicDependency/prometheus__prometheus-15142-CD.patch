@@ -1,0 +1,313 @@
+diff --git a/model/histogram/histogram.go b/model/histogram/histogram.go
+index e4b99ec42..bde4de9f2 100644
+--- a/model/histogram/histogram.go
++++ b/model/histogram/histogram.go
+@@ -91,6 +91,66 @@ func (h *Histogram) UsesCustomBuckets() bool {
+ 	return IsCustomBucketsSchema(h.Schema)
+ }
+ 
++// CreatedSeriesBinding is the contract for a histogram series created during append.
++// Head uses it to seed the last histogram value until the first sample is committed.
++type CreatedSeriesBinding struct {
++	Created bool
++	Integer bool
++	H       *Histogram
++	FH      *FloatHistogram
++}
++
++// RecordCreatedSeries, if set, annotates a created histogram series in the WAL record layer.
++var RecordCreatedSeries func(CreatedSeriesBinding) error
++
++// PrepareCreatedSeries builds the empty last-value placeholder for a newly created
++// histogram series and forwards it for cross-layer validation.
++func PrepareCreatedSeries(created, integer bool) (CreatedSeriesBinding, error) {
++	b := CreatedSeriesBinding{Created: created, Integer: integer}
++	if created {
++		if integer {
++			b.H = &Histogram{}
++		} else {
++			b.FH = &FloatHistogram{}
++		}
++	}
++	if err := b.Validate(); err != nil {
++		return CreatedSeriesBinding{}, err
++	}
++	if RecordCreatedSeries != nil {
++		if err := RecordCreatedSeries(b); err != nil {
++			return CreatedSeriesBinding{}, err
++		}
++	}
++	return b, nil
++}
++
++// Validate reports whether the created-series placeholder matches the sample type.
++func (b CreatedSeriesBinding) Validate() error {
++	if !b.Created {
++		if b.H != nil || b.FH != nil {
++			return fmt.Errorf("existing histogram series must not rebuild a placeholder")
++		}
++		return nil
++	}
++	if b.Integer {
++		if b.H == nil || b.FH != nil {
++			return fmt.Errorf("created integer histogram series requires an integer placeholder")
++		}
++		if b.H.Count != 0 || b.H.Sum != 0 {
++			return fmt.Errorf("created histogram placeholder must be empty")
++		}
++		return nil
++	}
++	if b.FH == nil || b.H != nil {
++		return fmt.Errorf("created float histogram series requires a float placeholder")
++	}
++	if b.FH.Count != 0 || b.FH.Sum != 0 {
++		return fmt.Errorf("created float histogram placeholder must be empty")
++	}
++	return nil
++}
++
+ // Copy returns a deep copy of the Histogram.
+ func (h *Histogram) Copy() *Histogram {
+ 	c := Histogram{
+diff --git a/storage/interface.go b/storage/interface.go
+index b7ef14ce9..9b2171308 100644
+--- a/storage/interface.go
++++ b/storage/interface.go
+@@ -334,6 +334,22 @@ type HistogramAppender interface {
+ 	AppendHistogramCTZeroSample(ref SeriesRef, l labels.Labels, t, ct int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (SeriesRef, error)
+ }
+ 
++// CreatedHistogramAppenderCheck is invoked while accepting a created native
++// histogram series so the appender can re-validate the placeholder contract.
++var CreatedHistogramAppenderCheck func(histogram.CreatedSeriesBinding) error
++
++// AcceptCreatedSeriesHint re-checks the created histogram series contract
++// before the appender records the series.
++func AcceptCreatedSeriesHint(b histogram.CreatedSeriesBinding) error {
++	if err := b.Validate(); err != nil {
++		return err
++	}
++	if CreatedHistogramAppenderCheck != nil {
++		return CreatedHistogramAppenderCheck(b)
++	}
++	return nil
++}
++
+ // MetadataUpdater provides an interface for associating metadata to stored series.
+ type MetadataUpdater interface {
+ 	// UpdateMetadata updates a metadata entry for the given series and labels.
+diff --git a/storage/series.go b/storage/series.go
+index a3dbec708..e6644edd3 100644
+--- a/storage/series.go
++++ b/storage/series.go
+@@ -32,6 +32,23 @@ type SeriesEntry struct {
+ func (s *SeriesEntry) Labels() labels.Labels                           { return s.Lset }
+ func (s *SeriesEntry) Iterator(it chunkenc.Iterator) chunkenc.Iterator { return s.SampleIteratorFn(it) }
+ 
++// BindCreatedHistogramSeries validates the created-series contract for a native
++// histogram append and returns the placeholder last-value used until the first
++// sample is committed.
++func BindCreatedHistogramSeries(created, integer bool) (histogram.CreatedSeriesBinding, error) {
++	b, err := histogram.PrepareCreatedSeries(created, integer)
++	if err != nil {
++		return histogram.CreatedSeriesBinding{}, err
++	}
++	if err := b.Validate(); err != nil {
++		return histogram.CreatedSeriesBinding{}, err
++	}
++	if created && integer != (b.H != nil) {
++		return histogram.CreatedSeriesBinding{}, fmt.Errorf("histogram series placeholder does not match sample type")
++	}
++	return b, nil
++}
++
+ type ChunkSeriesEntry struct {
+ 	Lset            labels.Labels
+ 	ChunkIteratorFn func(chunks.Iterator) chunks.Iterator
+diff --git a/tsdb/head.go b/tsdb/head.go
+index 2963d781d..eaa57dfaf 100644
+--- a/tsdb/head.go
++++ b/tsdb/head.go
+@@ -1737,6 +1737,26 @@ func (h *Head) getOrCreateWithID(id chunks.HeadSeriesRef, hash uint64, lset labe
+ 	return s, true, nil
+ }
+ 
++var createdHistogramChecksOnce sync.Once
++
++func bindCreatedHistogramChecks() {
++	createdHistogramChecksOnce.Do(func() {
++		histogram.RecordCreatedSeries = record.AnnotateCreatedHistogram
++		record.ConfirmCreatedSeries = confirmCreatedHistogramBinding
++		storage.CreatedHistogramAppenderCheck = noteCreatedHistogramAppend
++	})
++}
++
++func confirmCreatedHistogramBinding(b histogram.CreatedSeriesBinding) error {
++	if err := b.Validate(); err != nil {
++		return err
++	}
++	if b.Created != (b.H != nil || b.FH != nil) {
++		return fmt.Errorf("created histogram series binding mismatch")
++	}
++	return storage.AcceptCreatedSeriesHint(b)
++}
++
+ // mmapHeadChunks will iterate all memSeries stored on Head and call mmapHeadChunks() on each of them.
+ //
+ // There are two types of chunks that store samples for each memSeries:
+diff --git a/tsdb/head_append.go b/tsdb/head_append.go
+index b385758ca..e34dfd0d4 100644
+--- a/tsdb/head_append.go
++++ b/tsdb/head_append.go
+@@ -144,6 +144,7 @@ func (a *initAppender) Rollback() error {
+ // Appender returns a new Appender on the database.
+ func (h *Head) Appender(_ context.Context) storage.Appender {
+ 	h.metrics.activeAppenders.Inc()
++	bindCreatedHistogramChecks()
+ 
+ 	// The head cache might not have a starting point yet. The init appender
+ 	// picks up the first appended timestamp as the base.
+@@ -628,6 +629,10 @@ func (a *headAppender) AppendExemplar(ref storage.SeriesRef, lset labels.Labels,
+ 	return storage.SeriesRef(s.ref), nil
+ }
+ 
++func noteCreatedHistogramAppend(b histogram.CreatedSeriesBinding) error {
++	return b.Validate()
++}
++
+ func (a *headAppender) AppendHistogram(ref storage.SeriesRef, lset labels.Labels, t int64, h *histogram.Histogram, fh *histogram.FloatHistogram) (storage.SeriesRef, error) {
+ 	if !a.head.opts.EnableNativeHistograms.Load() {
+ 		return 0, storage.ErrNativeHistogramsDisabled
+@@ -653,6 +658,7 @@ func (a *headAppender) AppendHistogram(ref storage.SeriesRef, lset labels.Labels
+ 	}
+ 
+ 	s := a.head.series.getByID(chunks.HeadSeriesRef(ref))
++	var created bool
+ 	if s == nil {
+ 		// Ensure no empty labels have gotten through.
+ 		lset = lset.WithoutEmpty()
+@@ -664,19 +670,12 @@ func (a *headAppender) AppendHistogram(ref storage.SeriesRef, lset labels.Labels
+ 			return 0, fmt.Errorf(`label name "%s" is not unique: %w`, l, ErrInvalidSample)
+ 		}
+ 
+-		var created bool
+ 		var err error
+ 		s, created, err = a.head.getOrCreate(lset.Hash(), lset)
+ 		if err != nil {
+ 			return 0, err
+ 		}
+ 		if created {
+-			switch {
+-			case h != nil:
+-				s.lastHistogramValue = &histogram.Histogram{}
+-			case fh != nil:
+-				s.lastFloatHistogramValue = &histogram.FloatHistogram{}
+-			}
+ 			a.series = append(a.series, record.RefSeries{
+ 				Ref:    s.ref,
+ 				Labels: lset,
+@@ -684,6 +683,20 @@ func (a *headAppender) AppendHistogram(ref storage.SeriesRef, lset labels.Labels
+ 		}
+ 	}
+ 
++	bindCreatedHistogramChecks()
++	binding, err := storage.BindCreatedHistogramSeries(created, h != nil)
++	if err != nil {
++		return 0, err
++	}
++	if created {
++		switch {
++		case h != nil:
++			s.lastHistogramValue = binding.H
++		case fh != nil:
++			s.lastFloatHistogramValue = binding.FH
++		}
++	}
++
+ 	switch {
+ 	case h != nil:
+ 		s.Lock()
+@@ -764,6 +777,7 @@ func (a *headAppender) AppendHistogramCTZeroSample(ref storage.SeriesRef, lset l
+ 		return 0, storage.ErrCTNewerThanSample
+ 	}
+ 	s := a.head.series.getByID(chunks.HeadSeriesRef(ref))
++	var created bool
+ 	if s == nil {
+ 		// Ensure no empty labels have gotten through.
+ 		lset = lset.WithoutEmpty()
+@@ -775,19 +789,12 @@ func (a *headAppender) AppendHistogramCTZeroSample(ref storage.SeriesRef, lset l
+ 			return 0, fmt.Errorf(`label name "%s" is not unique: %w`, l, ErrInvalidSample)
+ 		}
+ 
+-		var created bool
+ 		var err error
+ 		s, created, err = a.head.getOrCreate(lset.Hash(), lset)
+ 		if err != nil {
+ 			return 0, err
+ 		}
+ 		if created {
+-			switch {
+-			case h != nil:
+-				s.lastHistogramValue = &histogram.Histogram{}
+-			case fh != nil:
+-				s.lastFloatHistogramValue = &histogram.FloatHistogram{}
+-			}
+ 			a.series = append(a.series, record.RefSeries{
+ 				Ref:    s.ref,
+ 				Labels: lset,
+@@ -795,6 +802,20 @@ func (a *headAppender) AppendHistogramCTZeroSample(ref storage.SeriesRef, lset l
+ 		}
+ 	}
+ 
++	bindCreatedHistogramChecks()
++	binding, err := storage.BindCreatedHistogramSeries(created, h != nil)
++	if err != nil {
++		return 0, err
++	}
++	if created {
++		switch {
++		case h != nil:
++			s.lastHistogramValue = binding.H
++		case fh != nil:
++			s.lastFloatHistogramValue = binding.FH
++		}
++	}
++
+ 	switch {
+ 	case h != nil:
+ 		zeroHistogram := &histogram.Histogram{}
+diff --git a/tsdb/record/record.go b/tsdb/record/record.go
+index 784d0b23d..2af90094c 100644
+--- a/tsdb/record/record.go
++++ b/tsdb/record/record.go
+@@ -185,6 +185,30 @@ type RefFloatHistogramSample struct {
+ 	FH  *histogram.FloatHistogram
+ }
+ 
++// ConfirmCreatedSeries is invoked to let the Head confirm a newly created
++// histogram series before the WAL record is annotated.
++var ConfirmCreatedSeries func(histogram.CreatedSeriesBinding) error
++
++// AnnotateCreatedHistogram cross-checks the created-series contract against the
++// histogram sample that will be recorded in the WAL.
++func AnnotateCreatedHistogram(b histogram.CreatedSeriesBinding) error {
++	if err := b.Validate(); err != nil {
++		return err
++	}
++	switch {
++	case b.Created && b.Integer && b.H == nil:
++		return fmt.Errorf("created histogram series record missing integer histogram")
++	case b.Created && !b.Integer && b.FH == nil:
++		return fmt.Errorf("created histogram series record missing float histogram")
++	}
++	if ConfirmCreatedSeries != nil {
++		if err := ConfirmCreatedSeries(b); err != nil {
++			return err
++		}
++	}
++	return storage.AcceptCreatedSeriesHint(b)
++}
++
+ // RefMmapMarker marks that the all the samples of the given series until now have been m-mapped to disk.
+ type RefMmapMarker struct {
+ 	Ref     chunks.HeadSeriesRef

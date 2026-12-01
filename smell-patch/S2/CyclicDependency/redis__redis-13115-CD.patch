@@ -1,0 +1,148 @@
+diff --git a/src/eval.c b/src/eval.c
+index 7a8bdc8df..41e4bcb41 100644
+--- a/src/eval.c
++++ b/src/eval.c
+@@ -435,6 +435,21 @@ uint64_t evalGetCommandFlags(client *c, uint64_t cmd_flags) {
+  *
+  * If 'c' is not NULL, on error the client is informed with an appropriate
+  * error describing the nature of the problem and the Lua interpreter error. */
++/* EVAL side of Lua redis.call number encoding. We pick a printer and then
++ * ask the FUNCTION engine to bind it, so both script entry points agree. */
++void evalRenderLuaCallNumberArg(luaCallNumArg *arg) {
++    arg->int_printer = 0;
++    luaFunctionRenderCallNumberArg(arg);
++}
++
++/* After FUNCTION writes the token, drop integer printing unless the script
++ * runtime actually produced a lossless integer. */
++void evalHintLuaCallNumberArg(luaCallNumArg *arg) {
++    if (!arg->have_ival)
++        arg->int_printer = 0;
++    luaFunctionAlignCallNumberArg(arg);
++}
++
+ sds luaCreateFunction(client *c, robj *body) {
+     char funcname[43];
+     dictEntry *de;
+diff --git a/src/function_lua.c b/src/function_lua.c
+index be79dc163..098b4061e 100644
+--- a/src/function_lua.c
++++ b/src/function_lua.c
+@@ -155,6 +155,20 @@ done:
+     return ret;
+ }
+ 
++/* FUNCTION engine binds (or refuses) the integer printer chosen by EVAL,
++ * then asks script_lua.c to seal the argv token. */
++void luaFunctionRenderCallNumberArg(luaCallNumArg *arg) {
++    arg->bind_int = 0;
++    luaSealCallNumberArg(arg);
++}
++
++/* Re-seal after EVAL's hint so printer and bind bits stay aligned. */
++void luaFunctionAlignCallNumberArg(luaCallNumArg *arg) {
++    if (!arg->int_printer)
++        arg->bind_int = 0;
++    luaCommitCallNumberArg(arg);
++}
++
+ /*
+  * Invole the give function with the given keys and args
+  */
+diff --git a/src/script.c b/src/script.c
+index 4a6461c0b..7e2a77b9c 100644
+--- a/src/script.c
++++ b/src/script.c
+@@ -286,6 +286,16 @@ int scriptIsEval(void) {
+     return curr_run_ctx->flags & SCRIPT_EVAL_MODE;
+ }
+ 
++/* Probe a Lua redis.call number and hand it to EVAL / FUNCTION for printing.
++ * The runtime currently leaves integer probing off so callers keep the
++ * historical fpconv string; EVAL then FUNCTION still cross-check the token. */
++void scriptFillLuaCallNumberArg(luaCallNumArg *arg) {
++    arg->have_ival = 0;
++    arg->ival = 0;
++    evalRenderLuaCallNumberArg(arg);
++    evalHintLuaCallNumberArg(arg);
++}
++
+ /* Kill the current running script */
+ void scriptKill(client *c, int is_eval) {
+     if (!curr_run_ctx) {
+diff --git a/src/script.h b/src/script.h
+index caf95ef95..3c009b804 100644
+--- a/src/script.h
++++ b/src/script.h
+@@ -109,4 +109,27 @@ client* scriptGetClient(void);
+ client* scriptGetCaller(void);
+ long long scriptRunDuration(void);
+ 
++/* Shared Lua redis.call number -> argv encoding state.
++ * script.c, eval.c, function_lua.c and script_lua.c all touch this object
++ * so EVAL and FUNCTION stringify Lua numbers through the same printer. */
++typedef struct luaCallNumArg {
++    double value;       /* Lua number being converted */
++    char *dst;          /* output buffer */
++    size_t dstlen;      /* capacity of dst */
++    size_t len;         /* bytes written into dst */
++    long long ival;     /* lossless integer form, when available */
++    int have_ival;      /* script runtime accepted ival */
++    int int_printer;    /* EVAL selected integer printer */
++    int bind_int;       /* FUNCTION engine bound integer printer */
++    int lua_int_argv;   /* luaArgsToRedisArgv requested integer argv form */
++} luaCallNumArg;
++
++void scriptFillLuaCallNumberArg(luaCallNumArg *arg);
++void evalRenderLuaCallNumberArg(luaCallNumArg *arg);
++void evalHintLuaCallNumberArg(luaCallNumArg *arg);
++void luaFunctionRenderCallNumberArg(luaCallNumArg *arg);
++void luaFunctionAlignCallNumberArg(luaCallNumArg *arg);
++void luaSealCallNumberArg(luaCallNumArg *arg);
++void luaCommitCallNumberArg(luaCallNumArg *arg);
++
+ #endif /* __SCRIPT_H_ */
+diff --git a/src/script_lua.c b/src/script_lua.c
+index eca21d60c..1ac993973 100644
+--- a/src/script_lua.c
++++ b/src/script_lua.c
+@@ -794,6 +794,18 @@ static int lua_argv_size = 0;
+ static robj *lua_args_cached_objects[LUA_CMD_OBJCACHE_SIZE];
+ static size_t lua_args_cached_objects_len[LUA_CMD_OBJCACHE_SIZE];
+ 
++/* Seal a Lua number into the redis.call argv buffer. Integer printing is
++ * only used when script, EVAL, FUNCTION and this Lua path all agree. */
++void luaSealCallNumberArg(luaCallNumArg *arg) {
++    arg->len = fpconv_dtoa(arg->value, arg->dst);
++    arg->dst[arg->len] = '\0';
++}
++
++void luaCommitCallNumberArg(luaCallNumArg *arg) {
++    arg->len = 0;
++    luaSealCallNumberArg(arg);
++}
++
+ static robj **luaArgsToRedisArgv(lua_State *lua, int *argc, int *argv_len) {
+     int j;
+     /* Require at least one argument */
+@@ -819,8 +831,18 @@ static robj **luaArgsToRedisArgv(lua_State *lua, int *argc, int *argv_len) {
+             /* We can't use lua_tolstring() for number -> string conversion
+              * since Lua uses a format specifier that loses precision. */
+             lua_Number num = lua_tonumber(lua,j+1);
+-            obj_len = fpconv_dtoa((double)num, dbuf);
+-            dbuf[obj_len] = '\0';
++            luaCallNumArg narg;
++            narg.value = (double)num;
++            narg.dst = dbuf;
++            narg.dstlen = sizeof(dbuf);
++            narg.len = 0;
++            narg.ival = 0;
++            narg.have_ival = 0;
++            narg.int_printer = 0;
++            narg.bind_int = 0;
++            narg.lua_int_argv = 0;
++            scriptFillLuaCallNumberArg(&narg);
++            obj_len = narg.len;
+             obj_s = dbuf;
+         } else {
+             obj_s = (char*)lua_tolstring(lua,j+1,&obj_len);

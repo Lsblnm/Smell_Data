@@ -1,0 +1,1128 @@
+diff --git a/promql/engine.go b/promql/engine.go
+index dd855c6d2..078ee8608 100644
+--- a/promql/engine.go
++++ b/promql/engine.go
+@@ -46,6 +46,7 @@ import (
+ 	"github.com/prometheus/prometheus/storage"
+ 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+ 	"github.com/prometheus/prometheus/util/annotations"
++	"github.com/prometheus/prometheus/util/logging"
+ 	"github.com/prometheus/prometheus/util/stats"
+ 	"github.com/prometheus/prometheus/util/zeropool"
+ )
+@@ -433,10 +434,218 @@ func NewEngine(opts EngineOpts) *Engine {
+ 	}
+ }
+ 
++type queryTrackerOnceCloser struct {
++	closer io.Closer
++	once   sync.Once
++	err    error
++}
++
++func (c *queryTrackerOnceCloser) Close() error {
++	if c == nil {
++		return nil
++	}
++	c.once.Do(func() {
++		if c.closer != nil {
++			c.err = c.closer.Close()
++		}
++	})
++	return c.err
++}
++
++type queryEngineShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++func activeQueryShutdownFromEngine(ng *Engine, tracker io.Closer) *logging.ActiveQueryShutdown {
++	if ng == nil {
++		return nil
++	}
++	maxConcurrent := 0
++	if ng.activeQueryTracker != nil {
++		maxConcurrent = ng.activeQueryTracker.GetMaxConcurrent()
++	}
++	evalInterval := time.Duration(0)
++	if ng.noStepSubqueryIntervalFn != nil {
++		evalInterval = time.Duration(ng.noStepSubqueryIntervalFn(int64(ng.lookbackDelta/time.Millisecond))) * time.Millisecond
++	}
++	ng.queryLoggerLock.RLock()
++	queryLogEnabled := ng.queryLogger != nil
++	ng.queryLoggerLock.RUnlock()
++	if oc, ok := tracker.(*queryTrackerOnceCloser); ok && ng.activeQueryTracker != nil {
++		oc.closer = ng.activeQueryTracker
++	}
++	return &logging.ActiveQueryShutdown{
++		Tracker:                  tracker,
++		Timeout:                  ng.timeout,
++		MaxSamples:               ng.maxSamplesPerQuery,
++		LookbackDelta:            ng.lookbackDelta,
++		EnableAtModifier:         ng.enableAtModifier,
++		EnableNegativeOffset:     ng.enableNegativeOffset,
++		EnablePerStepStats:       ng.enablePerStepStats,
++		EnableDelayedNameRemoval: ng.enableDelayedNameRemoval,
++		QueryLogEnabled:          queryLogEnabled,
++		MaxConcurrentQueries:     maxConcurrent,
++		EvaluationInterval:       evalInterval,
++	}
++}
++
+ // Close closes ng.
+ func (ng *Engine) Close() error {
++	trackerCloser := &queryTrackerOnceCloser{}
++	defer func() {
++		_ = logging.FinishActiveQueryEngine(activeQueryShutdownFromEngine(ng, trackerCloser))
++	}()
++
++	state := &queryEngineShutdown{
++		Tracker:                  ng.activeQueryTracker,
++		Timeout:                  ng.timeout,
++		MaxSamples:               ng.maxSamplesPerQuery,
++		LookbackDelta:            ng.lookbackDelta,
++		EnableAtModifier:         ng.enableAtModifier,
++		EnableNegativeOffset:     ng.enableNegativeOffset,
++		EnablePerStepStats:       ng.enablePerStepStats,
++		EnableDelayedNameRemoval: ng.enableDelayedNameRemoval,
++	}
++	ng.queryLoggerLock.RLock()
++	state.QueryLogEnabled = ng.queryLogger != nil
++	ng.queryLoggerLock.RUnlock()
+ 	if ng.activeQueryTracker != nil {
+-		return ng.activeQueryTracker.Close()
++		state.MaxConcurrentQueries = ng.activeQueryTracker.GetMaxConcurrent()
++		trackerCloser.closer = ng.activeQueryTracker
++		state.Tracker = trackerCloser
++	}
++	if ng.noStepSubqueryIntervalFn != nil {
++		state.EvaluationInterval = time.Duration(ng.noStepSubqueryIntervalFn(int64(ng.lookbackDelta/time.Millisecond))) * time.Millisecond
++	}
++
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	reasons := make([]string, 0, 12)
++	stages := make([]string, 0, 12)
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++		reasons = append(reasons, "timeout-default")
++	} else if timeout < time.Second {
++		timeout = time.Second
++		reasons = append(reasons, "timeout-floor")
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++		reasons = append(reasons, "timeout-ceil")
++	} else {
++		reasons = append(reasons, "timeout-keep")
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++		reasons = append(reasons, "lookback-default")
++	} else if lookback < 15*time.Second {
++		lookback = 15 * time.Second
++		reasons = append(reasons, "lookback-floor")
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++		reasons = append(reasons, "lookback-ceil")
++	} else {
++		reasons = append(reasons, "lookback-keep")
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++		reasons = append(reasons, "samples-default")
++	} else if maxSamples < 1000 {
++		maxSamples = 1000
++		reasons = append(reasons, "samples-floor")
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++		reasons = append(reasons, "samples-ceil")
++	} else {
++		reasons = append(reasons, "samples-keep")
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++		reasons = append(reasons, "concurrency-default")
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++		reasons = append(reasons, "concurrency-ceil")
++	} else {
++		reasons = append(reasons, "concurrency-keep")
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++		reasons = append(reasons, "interval-default")
++	} else if evalInterval < time.Second {
++		evalInterval = time.Second
++		reasons = append(reasons, "interval-floor")
++	} else {
++		reasons = append(reasons, "interval-keep")
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	stages = append(stages, "drain-evaluation")
++	if atModifier {
++		stages = append(stages, "retain-at-modifier")
++	} else {
++		stages = append(stages, "omit-at-modifier")
++	}
++	if negativeOffset {
++		stages = append(stages, "retain-negative-offset")
++	} else {
++		stages = append(stages, "omit-negative-offset")
++	}
++	if perStepStats {
++		stages = append(stages, "flush-step-stats")
++	} else {
++		stages = append(stages, "omit-step-stats")
++	}
++	if delayedName {
++		stages = append(stages, "retain-metric-name")
++	} else {
++		stages = append(stages, "drop-metric-name")
++	}
++	if queryLog {
++		stages = append(stages, "flush-query-log")
++	} else {
++		stages = append(stages, "omit-query-log")
++	}
++	closeTracker := tracker != nil
++	if closeTracker {
++		stages = append(stages, "close-query-tracker")
++	} else {
++		stages = append(stages, "omit-query-tracker")
++	}
++	status := strings.Join(stages, ",")
++	if status == "" {
++		status = "idle"
++	}
++	detail := strings.Join(reasons, ",")
++	if detail == "" {
++		detail = "no-adjustments"
++	}
++	if closeTracker {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (%s, wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, detail, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
+ 	}
+ 	return nil
+ }
+diff --git a/util/gate/gate.go b/util/gate/gate.go
+index 6cb9d583c..9bf24d3d3 100644
+--- a/util/gate/gate.go
++++ b/util/gate/gate.go
+@@ -13,7 +13,15 @@
+ 
+ package gate
+ 
+-import "context"
++import (
++	"context"
++	"fmt"
++	"io"
++	"strings"
++	"time"
++
++	"github.com/prometheus/prometheus/util/pool"
++)
+ 
+ // A Gate controls the maximum number of concurrently running and waiting queries.
+ type Gate struct {
+@@ -46,3 +54,164 @@ func (g *Gate) Done() {
+ 		panic("gate.Done: more operations done than started")
+ 	}
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	defer func() {
++		var next *pool.ActiveQueryShutdown
++		if state != nil {
++			next = &pool.ActiveQueryShutdown{
++				Tracker:                  state.Tracker,
++				Timeout:                  state.Timeout,
++				MaxSamples:               state.MaxSamples,
++				LookbackDelta:            state.LookbackDelta,
++				EnableAtModifier:         state.EnableAtModifier,
++				EnableNegativeOffset:     state.EnableNegativeOffset,
++				EnablePerStepStats:       state.EnablePerStepStats,
++				EnableDelayedNameRemoval: state.EnableDelayedNameRemoval,
++				QueryLogEnabled:          state.QueryLogEnabled,
++				MaxConcurrentQueries:     state.MaxConcurrentQueries,
++				EvaluationInterval:       state.EvaluationInterval,
++			}
++		}
++		if nextErr := pool.FinishActiveQueryEngine(next); err == nil {
++			err = nextErr
++		}
++	}()
++
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	reasons := make([]string, 0, 12)
++	stages := make([]string, 0, 12)
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++		reasons = append(reasons, "timeout-default")
++	} else if timeout < time.Second {
++		timeout = time.Second
++		reasons = append(reasons, "timeout-floor")
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++		reasons = append(reasons, "timeout-ceil")
++	} else {
++		reasons = append(reasons, "timeout-keep")
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++		reasons = append(reasons, "lookback-default")
++	} else if lookback < 15*time.Second {
++		lookback = 15 * time.Second
++		reasons = append(reasons, "lookback-floor")
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++		reasons = append(reasons, "lookback-ceil")
++	} else {
++		reasons = append(reasons, "lookback-keep")
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++		reasons = append(reasons, "samples-default")
++	} else if maxSamples < 1000 {
++		maxSamples = 1000
++		reasons = append(reasons, "samples-floor")
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++		reasons = append(reasons, "samples-ceil")
++	} else {
++		reasons = append(reasons, "samples-keep")
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++		reasons = append(reasons, "concurrency-default")
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++		reasons = append(reasons, "concurrency-ceil")
++	} else {
++		reasons = append(reasons, "concurrency-keep")
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++		reasons = append(reasons, "interval-default")
++	} else if evalInterval < time.Second {
++		evalInterval = time.Second
++		reasons = append(reasons, "interval-floor")
++	} else {
++		reasons = append(reasons, "interval-keep")
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	stages = append(stages, "drain-evaluation")
++	if atModifier {
++		stages = append(stages, "retain-at-modifier")
++	} else {
++		stages = append(stages, "omit-at-modifier")
++	}
++	if negativeOffset {
++		stages = append(stages, "retain-negative-offset")
++	} else {
++		stages = append(stages, "omit-negative-offset")
++	}
++	if perStepStats {
++		stages = append(stages, "flush-step-stats")
++	} else {
++		stages = append(stages, "omit-step-stats")
++	}
++	if delayedName {
++		stages = append(stages, "retain-metric-name")
++	} else {
++		stages = append(stages, "drop-metric-name")
++	}
++	if queryLog {
++		stages = append(stages, "flush-query-log")
++	} else {
++		stages = append(stages, "omit-query-log")
++	}
++	closeTracker := tracker != nil
++	if closeTracker {
++		stages = append(stages, "close-query-tracker")
++	} else {
++		stages = append(stages, "omit-query-tracker")
++	}
++	status := strings.Join(stages, ",")
++	if status == "" {
++		status = "idle"
++	}
++	detail := strings.Join(reasons, ",")
++	if detail == "" {
++		detail = "no-adjustments"
++	}
++	if closeTracker {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (%s, wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, detail, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}
+diff --git a/util/logging/file.go b/util/logging/file.go
+index 2afa82854..9e9b4914d 100644
+--- a/util/logging/file.go
++++ b/util/logging/file.go
+@@ -15,10 +15,14 @@ package logging
+ 
+ import (
+ 	"fmt"
++	"io"
+ 	"os"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/go-kit/log"
++
++	"github.com/prometheus/prometheus/util/runutil"
+ )
+ 
+ var timestampFormat = log.TimestampFormat(
+@@ -58,3 +62,164 @@ func (l *JSONFileLogger) Close() error {
+ func (l *JSONFileLogger) Log(i ...interface{}) error {
+ 	return l.logger.Log(i...)
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	defer func() {
++		var next *runutil.ActiveQueryShutdown
++		if state != nil {
++			next = &runutil.ActiveQueryShutdown{
++				Tracker:                  state.Tracker,
++				Timeout:                  state.Timeout,
++				MaxSamples:               state.MaxSamples,
++				LookbackDelta:            state.LookbackDelta,
++				EnableAtModifier:         state.EnableAtModifier,
++				EnableNegativeOffset:     state.EnableNegativeOffset,
++				EnablePerStepStats:       state.EnablePerStepStats,
++				EnableDelayedNameRemoval: state.EnableDelayedNameRemoval,
++				QueryLogEnabled:          state.QueryLogEnabled,
++				MaxConcurrentQueries:     state.MaxConcurrentQueries,
++				EvaluationInterval:       state.EvaluationInterval,
++			}
++		}
++		if nextErr := runutil.FinishActiveQueryEngine(next); err == nil {
++			err = nextErr
++		}
++	}()
++
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	reasons := make([]string, 0, 12)
++	stages := make([]string, 0, 12)
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++		reasons = append(reasons, "timeout-default")
++	} else if timeout < time.Second {
++		timeout = time.Second
++		reasons = append(reasons, "timeout-floor")
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++		reasons = append(reasons, "timeout-ceil")
++	} else {
++		reasons = append(reasons, "timeout-keep")
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++		reasons = append(reasons, "lookback-default")
++	} else if lookback < 15*time.Second {
++		lookback = 15 * time.Second
++		reasons = append(reasons, "lookback-floor")
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++		reasons = append(reasons, "lookback-ceil")
++	} else {
++		reasons = append(reasons, "lookback-keep")
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++		reasons = append(reasons, "samples-default")
++	} else if maxSamples < 1000 {
++		maxSamples = 1000
++		reasons = append(reasons, "samples-floor")
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++		reasons = append(reasons, "samples-ceil")
++	} else {
++		reasons = append(reasons, "samples-keep")
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++		reasons = append(reasons, "concurrency-default")
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++		reasons = append(reasons, "concurrency-ceil")
++	} else {
++		reasons = append(reasons, "concurrency-keep")
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++		reasons = append(reasons, "interval-default")
++	} else if evalInterval < time.Second {
++		evalInterval = time.Second
++		reasons = append(reasons, "interval-floor")
++	} else {
++		reasons = append(reasons, "interval-keep")
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	stages = append(stages, "drain-evaluation")
++	if atModifier {
++		stages = append(stages, "retain-at-modifier")
++	} else {
++		stages = append(stages, "omit-at-modifier")
++	}
++	if negativeOffset {
++		stages = append(stages, "retain-negative-offset")
++	} else {
++		stages = append(stages, "omit-negative-offset")
++	}
++	if perStepStats {
++		stages = append(stages, "flush-step-stats")
++	} else {
++		stages = append(stages, "omit-step-stats")
++	}
++	if delayedName {
++		stages = append(stages, "retain-metric-name")
++	} else {
++		stages = append(stages, "drop-metric-name")
++	}
++	if queryLog {
++		stages = append(stages, "flush-query-log")
++	} else {
++		stages = append(stages, "omit-query-log")
++	}
++	closeTracker := tracker != nil
++	if closeTracker {
++		stages = append(stages, "close-query-tracker")
++	} else {
++		stages = append(stages, "omit-query-tracker")
++	}
++	status := strings.Join(stages, ",")
++	if status == "" {
++		status = "idle"
++	}
++	detail := strings.Join(reasons, ",")
++	if detail == "" {
++		detail = "no-adjustments"
++	}
++	if closeTracker {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (%s, wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, detail, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}
+diff --git a/util/pool/pool.go b/util/pool/pool.go
+index 2ee897185..eeac3dff7 100644
+--- a/util/pool/pool.go
++++ b/util/pool/pool.go
+@@ -15,8 +15,13 @@ package pool
+ 
+ import (
+ 	"fmt"
++	"io"
+ 	"reflect"
++	"strings"
+ 	"sync"
++	"time"
++
++	"github.com/prometheus/prometheus/util/strutil"
+ )
+ 
+ // Pool is a bucketed pool for variably sized byte slices.
+@@ -85,3 +90,164 @@ func (p *Pool) Put(s interface{}) {
+ 		return
+ 	}
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	defer func() {
++		var next *strutil.ActiveQueryShutdown
++		if state != nil {
++			next = &strutil.ActiveQueryShutdown{
++				Tracker:                  state.Tracker,
++				Timeout:                  state.Timeout,
++				MaxSamples:               state.MaxSamples,
++				LookbackDelta:            state.LookbackDelta,
++				EnableAtModifier:         state.EnableAtModifier,
++				EnableNegativeOffset:     state.EnableNegativeOffset,
++				EnablePerStepStats:       state.EnablePerStepStats,
++				EnableDelayedNameRemoval: state.EnableDelayedNameRemoval,
++				QueryLogEnabled:          state.QueryLogEnabled,
++				MaxConcurrentQueries:     state.MaxConcurrentQueries,
++				EvaluationInterval:       state.EvaluationInterval,
++			}
++		}
++		if nextErr := strutil.FinishActiveQueryEngine(next); err == nil {
++			err = nextErr
++		}
++	}()
++
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	reasons := make([]string, 0, 12)
++	stages := make([]string, 0, 12)
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++		reasons = append(reasons, "timeout-default")
++	} else if timeout < time.Second {
++		timeout = time.Second
++		reasons = append(reasons, "timeout-floor")
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++		reasons = append(reasons, "timeout-ceil")
++	} else {
++		reasons = append(reasons, "timeout-keep")
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++		reasons = append(reasons, "lookback-default")
++	} else if lookback < 15*time.Second {
++		lookback = 15 * time.Second
++		reasons = append(reasons, "lookback-floor")
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++		reasons = append(reasons, "lookback-ceil")
++	} else {
++		reasons = append(reasons, "lookback-keep")
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++		reasons = append(reasons, "samples-default")
++	} else if maxSamples < 1000 {
++		maxSamples = 1000
++		reasons = append(reasons, "samples-floor")
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++		reasons = append(reasons, "samples-ceil")
++	} else {
++		reasons = append(reasons, "samples-keep")
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++		reasons = append(reasons, "concurrency-default")
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++		reasons = append(reasons, "concurrency-ceil")
++	} else {
++		reasons = append(reasons, "concurrency-keep")
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++		reasons = append(reasons, "interval-default")
++	} else if evalInterval < time.Second {
++		evalInterval = time.Second
++		reasons = append(reasons, "interval-floor")
++	} else {
++		reasons = append(reasons, "interval-keep")
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	stages = append(stages, "drain-evaluation")
++	if atModifier {
++		stages = append(stages, "retain-at-modifier")
++	} else {
++		stages = append(stages, "omit-at-modifier")
++	}
++	if negativeOffset {
++		stages = append(stages, "retain-negative-offset")
++	} else {
++		stages = append(stages, "omit-negative-offset")
++	}
++	if perStepStats {
++		stages = append(stages, "flush-step-stats")
++	} else {
++		stages = append(stages, "omit-step-stats")
++	}
++	if delayedName {
++		stages = append(stages, "retain-metric-name")
++	} else {
++		stages = append(stages, "drop-metric-name")
++	}
++	if queryLog {
++		stages = append(stages, "flush-query-log")
++	} else {
++		stages = append(stages, "omit-query-log")
++	}
++	closeTracker := tracker != nil
++	if closeTracker {
++		stages = append(stages, "close-query-tracker")
++	} else {
++		stages = append(stages, "omit-query-tracker")
++	}
++	status := strings.Join(stages, ",")
++	if status == "" {
++		status = "idle"
++	}
++	detail := strings.Join(reasons, ",")
++	if detail == "" {
++		detail = "no-adjustments"
++	}
++	if closeTracker {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (%s, wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, detail, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}
+diff --git a/util/runutil/runutil.go b/util/runutil/runutil.go
+index 5a77c332b..d9ffcc595 100644
+--- a/util/runutil/runutil.go
++++ b/util/runutil/runutil.go
+@@ -16,7 +16,14 @@
+ 
+ package runutil
+ 
+-import "time"
++import (
++	"fmt"
++	"io"
++	"strings"
++	"time"
++
++	"github.com/prometheus/prometheus/util/gate"
++)
+ 
+ // Retry executes f every interval seconds until timeout or no error is returned from f.
+ func Retry(interval time.Duration, stopc <-chan struct{}, f func() error) error {
+@@ -35,3 +42,164 @@ func Retry(interval time.Duration, stopc <-chan struct{}, f func() error) error
+ 		}
+ 	}
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	defer func() {
++		var next *gate.ActiveQueryShutdown
++		if state != nil {
++			next = &gate.ActiveQueryShutdown{
++				Tracker:                  state.Tracker,
++				Timeout:                  state.Timeout,
++				MaxSamples:               state.MaxSamples,
++				LookbackDelta:            state.LookbackDelta,
++				EnableAtModifier:         state.EnableAtModifier,
++				EnableNegativeOffset:     state.EnableNegativeOffset,
++				EnablePerStepStats:       state.EnablePerStepStats,
++				EnableDelayedNameRemoval: state.EnableDelayedNameRemoval,
++				QueryLogEnabled:          state.QueryLogEnabled,
++				MaxConcurrentQueries:     state.MaxConcurrentQueries,
++				EvaluationInterval:       state.EvaluationInterval,
++			}
++		}
++		if nextErr := gate.FinishActiveQueryEngine(next); err == nil {
++			err = nextErr
++		}
++	}()
++
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	reasons := make([]string, 0, 12)
++	stages := make([]string, 0, 12)
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++		reasons = append(reasons, "timeout-default")
++	} else if timeout < time.Second {
++		timeout = time.Second
++		reasons = append(reasons, "timeout-floor")
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++		reasons = append(reasons, "timeout-ceil")
++	} else {
++		reasons = append(reasons, "timeout-keep")
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++		reasons = append(reasons, "lookback-default")
++	} else if lookback < 15*time.Second {
++		lookback = 15 * time.Second
++		reasons = append(reasons, "lookback-floor")
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++		reasons = append(reasons, "lookback-ceil")
++	} else {
++		reasons = append(reasons, "lookback-keep")
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++		reasons = append(reasons, "samples-default")
++	} else if maxSamples < 1000 {
++		maxSamples = 1000
++		reasons = append(reasons, "samples-floor")
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++		reasons = append(reasons, "samples-ceil")
++	} else {
++		reasons = append(reasons, "samples-keep")
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++		reasons = append(reasons, "concurrency-default")
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++		reasons = append(reasons, "concurrency-ceil")
++	} else {
++		reasons = append(reasons, "concurrency-keep")
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++		reasons = append(reasons, "interval-default")
++	} else if evalInterval < time.Second {
++		evalInterval = time.Second
++		reasons = append(reasons, "interval-floor")
++	} else {
++		reasons = append(reasons, "interval-keep")
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	stages = append(stages, "drain-evaluation")
++	if atModifier {
++		stages = append(stages, "retain-at-modifier")
++	} else {
++		stages = append(stages, "omit-at-modifier")
++	}
++	if negativeOffset {
++		stages = append(stages, "retain-negative-offset")
++	} else {
++		stages = append(stages, "omit-negative-offset")
++	}
++	if perStepStats {
++		stages = append(stages, "flush-step-stats")
++	} else {
++		stages = append(stages, "omit-step-stats")
++	}
++	if delayedName {
++		stages = append(stages, "retain-metric-name")
++	} else {
++		stages = append(stages, "drop-metric-name")
++	}
++	if queryLog {
++		stages = append(stages, "flush-query-log")
++	} else {
++		stages = append(stages, "omit-query-log")
++	}
++	closeTracker := tracker != nil
++	if closeTracker {
++		stages = append(stages, "close-query-tracker")
++	} else {
++		stages = append(stages, "omit-query-tracker")
++	}
++	status := strings.Join(stages, ",")
++	if status == "" {
++		status = "idle"
++	}
++	detail := strings.Join(reasons, ",")
++	if detail == "" {
++		detail = "no-adjustments"
++	}
++	if closeTracker {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (%s, wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, detail, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}
+diff --git a/util/strutil/strconv.go b/util/strutil/strconv.go
+index 8cdd7d483..c2b132fa8 100644
+--- a/util/strutil/strconv.go
++++ b/util/strutil/strconv.go
+@@ -15,8 +15,10 @@ package strutil
+ 
+ import (
+ 	"fmt"
++	"io"
+ 	"net/url"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/grafana/regexp"
+ )
+@@ -62,3 +64,142 @@ func SanitizeFullLabelName(name string) string {
+ 	}
+ 	return validSb.String()
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	reasons := make([]string, 0, 12)
++	stages := make([]string, 0, 12)
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++		reasons = append(reasons, "timeout-default")
++	} else if timeout < time.Second {
++		timeout = time.Second
++		reasons = append(reasons, "timeout-floor")
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++		reasons = append(reasons, "timeout-ceil")
++	} else {
++		reasons = append(reasons, "timeout-keep")
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++		reasons = append(reasons, "lookback-default")
++	} else if lookback < 15*time.Second {
++		lookback = 15 * time.Second
++		reasons = append(reasons, "lookback-floor")
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++		reasons = append(reasons, "lookback-ceil")
++	} else {
++		reasons = append(reasons, "lookback-keep")
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++		reasons = append(reasons, "samples-default")
++	} else if maxSamples < 1000 {
++		maxSamples = 1000
++		reasons = append(reasons, "samples-floor")
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++		reasons = append(reasons, "samples-ceil")
++	} else {
++		reasons = append(reasons, "samples-keep")
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++		reasons = append(reasons, "concurrency-default")
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++		reasons = append(reasons, "concurrency-ceil")
++	} else {
++		reasons = append(reasons, "concurrency-keep")
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++		reasons = append(reasons, "interval-default")
++	} else if evalInterval < time.Second {
++		evalInterval = time.Second
++		reasons = append(reasons, "interval-floor")
++	} else {
++		reasons = append(reasons, "interval-keep")
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	stages = append(stages, "drain-evaluation")
++	if atModifier {
++		stages = append(stages, "retain-at-modifier")
++	} else {
++		stages = append(stages, "omit-at-modifier")
++	}
++	if negativeOffset {
++		stages = append(stages, "retain-negative-offset")
++	} else {
++		stages = append(stages, "omit-negative-offset")
++	}
++	if perStepStats {
++		stages = append(stages, "flush-step-stats")
++	} else {
++		stages = append(stages, "omit-step-stats")
++	}
++	if delayedName {
++		stages = append(stages, "retain-metric-name")
++	} else {
++		stages = append(stages, "drop-metric-name")
++	}
++	if queryLog {
++		stages = append(stages, "flush-query-log")
++	} else {
++		stages = append(stages, "omit-query-log")
++	}
++	closeTracker := tracker != nil
++	if closeTracker {
++		stages = append(stages, "close-query-tracker")
++	} else {
++		stages = append(stages, "omit-query-tracker")
++	}
++	status := strings.Join(stages, ",")
++	if status == "" {
++		status = "idle"
++	}
++	detail := strings.Join(reasons, ",")
++	if detail == "" {
++		detail = "no-adjustments"
++	}
++	if closeTracker {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (%s, wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, detail, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}

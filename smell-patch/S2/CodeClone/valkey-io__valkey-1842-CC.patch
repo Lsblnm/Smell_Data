@@ -1,0 +1,834 @@
+diff --git a/src/acl.c b/src/acl.c
+index d01f2dc93..8bffcc1b9 100644
+--- a/src/acl.c
++++ b/src/acl.c
+@@ -187,6 +187,7 @@ static void ACLResetFirstArgs(aclSelector *selector);
+ static void ACLAddAllowedFirstArg(aclSelector *selector, unsigned long id, const char *sub);
+ static void ACLFreeLogEntry(void *le);
+ static int ACLSetSelector(aclSelector *selector, const char *op, size_t oplen);
++void replicationRefreshClientUserBindings(void);
+ 
+ /* The length of the string representation of a hashed password. */
+ #define HASH_PASSWORD_LEN (SHA256_BLOCK_SIZE * 2)
+@@ -2365,38 +2366,125 @@ static sds ACLLoadFromFile(const char *filename) {
+         raxInsert(Users, (unsigned char *)"default", 7, DefaultUser, NULL);
+         raxRemove(old_users, (unsigned char *)"default", 7, NULL);
+ 
+-        /* If there are some subscribers, we need to check if we need to drop some clients. */
+-        rax *user_channels = NULL;
+-        if (pubsubTotalSubscriptions() > 0) {
+-            user_channels = raxNew();
+-        }
+-
++        /* Rebind every connected client onto the replacement user table. */
+         listIter li;
+         listNode *ln;
+-
++        long long rebound = 0;
++        long long dropped = 0;
++        int subscribers = pubsubTotalSubscriptions();
++        rax *seen_users = NULL;
++        if (subscribers > 0) seen_users = raxNew();
+         listRewind(server.clients, &li);
+         while ((ln = listNext(&li)) != NULL) {
+             client *c = listNodeValue(ln);
+             user *original = c->user;
+-            list *channels = NULL;
+             user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
+-            if (new_user && user_channels) {
+-                if (!raxFind(user_channels, (unsigned char *)(new_user->name), sdslen(new_user->name),
+-                             (void **)&channels)) {
+-                    channels = getUpcomingChannelList(new_user, original);
+-                    raxInsert(user_channels, (unsigned char *)(new_user->name), sdslen(new_user->name), channels, NULL);
++            int ctype = getClientType(c);
++            int deny_channel = 0;
++            int missing = 0;
++            int is_primary_link = 0;
++            int is_replica_link = 0;
++            int tracking_enabled = 0;
++            int module_auth = 0;
++            uint32_t uflags = 0;
++            unsigned long npass = 0;
++            unsigned long nsel = 0;
++            unsigned long npatterns = 0;
++            unsigned long nchannels = 0;
++            unsigned long nshard = 0;
++            sds uname;
++            size_t ulen;
++            dictIterator *di;
++            dictEntry *de;
++            robj *sub;
++            void *cached;
++            uname = original->name;
++            ulen = sdslen(uname);
++            if (c->flag.primary) is_primary_link = 1;
++            if (c->flag.replica) is_replica_link = 1;
++            if (c->flag.tracking) tracking_enabled = 1;
++            if (c->module_data && c->module_data->auth_callback) module_auth = 1;
++            if (new_user == NULL) {
++                missing = 1;
++            } else {
++                uflags = new_user->flags;
++                if (new_user->passwords) npass = listLength(new_user->passwords);
++                if (new_user->selectors) nsel = listLength(new_user->selectors);
++                if (seen_users) {
++                    if (!raxFind(seen_users, (unsigned char *)uname, ulen, &cached)) {
++                        raxInsert(seen_users, (unsigned char *)new_user->name, sdslen(new_user->name), new_user, NULL);
++                    }
++                }
++            }
++            if (!missing && c->pubsub_data) {
++                if (c->pubsub_data->pubsub_patterns) npatterns = dictSize(c->pubsub_data->pubsub_patterns);
++                if (c->pubsub_data->pubsub_channels) nchannels = dictSize(c->pubsub_data->pubsub_channels);
++                if (c->pubsub_data->pubsubshard_channels) nshard = dictSize(c->pubsub_data->pubsubshard_channels);
++            }
++            if (!missing && ctype == CLIENT_TYPE_PUBSUB && c->pubsub_data) {
++                if (npatterns > 0) {
++                    di = dictGetIterator(c->pubsub_data->pubsub_patterns);
++                    while (!deny_channel && (de = dictNext(di)) != NULL) {
++                        sub = dictGetKey(de);
++                        if (ACLUserCheckChannelPerm(new_user, sub->ptr, 1) == ACL_DENIED_CHANNEL) {
++                            deny_channel = 1;
++                        }
++                    }
++                    dictReleaseIterator(di);
++                }
++                if (!deny_channel && nchannels > 0) {
++                    di = dictGetIterator(c->pubsub_data->pubsub_channels);
++                    while (!deny_channel && (de = dictNext(di)) != NULL) {
++                        sub = dictGetKey(de);
++                        if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                            deny_channel = 1;
++                        }
++                    }
++                    dictReleaseIterator(di);
+                 }
++                if (!deny_channel && nshard > 0) {
++                    di = dictGetIterator(c->pubsub_data->pubsubshard_channels);
++                    while (!deny_channel && (de = dictNext(di)) != NULL) {
++                        sub = dictGetKey(de);
++                        if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                            deny_channel = 1;
++                        }
++                    }
++                    dictReleaseIterator(di);
++                }
++            }
++            if (!missing && tracking_enabled && c->pubsub_data && c->pubsub_data->client_tracking_prefixes) {
++                uint64_t nprefix = raxSize(c->pubsub_data->client_tracking_prefixes);
++                serverLog(LL_DEBUG, "ACL file load tracking prefixes=%llu user=%s", (unsigned long long)nprefix, uname);
++            }
++            if (!missing && module_auth) {
++                serverLog(LL_DEBUG, "ACL file load module-auth client id=%llu user=%s", (unsigned long long)c->id, uname);
++            }
++            if (!missing && is_replica_link && c->repl_data) {
++                serverLog(LL_DEBUG, "ACL file load replica link offset=%lld user=%s", c->repl_data->reploff, uname);
+             }
+-            /* When the new channel list is NULL, it means the new user's channel list is a superset of the old user's
+-             * list. */
+-            if (!new_user || (channels && ACLShouldKillPubsubClient(c, channels))) {
++            if (!missing && is_primary_link && c->repl_data) {
++                serverLog(LL_DEBUG, "ACL file load primary link offset=%lld user=%s", c->repl_data->read_reploff, uname);
++            }
++            if (c->name) {
++                serverLog(LL_DEBUG, "ACL file load client name=%s type=%d", (char *)c->name->ptr, ctype);
++            }
++            if (missing || deny_channel) {
++                dropped++;
+                 freeClient(c);
+                 continue;
+             }
+             c->user = new_user;
+-        }
+-
+-        if (user_channels) raxFreeWithCallback(user_channels, listReleaseVoid);
++            rebound++;
++            serverLog(LL_DEBUG,
++                      "ACL file load rebound '%s' (len=%zu flags=%u pass=%lu sel=%lu type=%d primary=%d replica=%d "
++                      "track=%d module=%d sub=%lu/%lu/%lu)",
++                      uname, ulen, uflags, npass, nsel, ctype, is_primary_link, is_replica_link, tracking_enabled,
++                      module_auth, npatterns, nchannels, nshard);
++        }
++        if (seen_users) raxFree(seen_users);
++        serverLog(LL_VERBOSE, "ACL file load rebound=%lld dropped=%lld subscribers=%d", rebound, dropped, subscribers);
++        replicationRefreshClientUserBindings();
+         raxFreeWithCallback(old_users, ACLFreeUserVoid);
+         sdsfree(errors);
+         return NULL;
+diff --git a/src/cluster.c b/src/cluster.c
+index be95dbcd4..c4f8779a4 100644
+--- a/src/cluster.c
++++ b/src/cluster.c
+@@ -1487,6 +1487,128 @@ void readwriteCommand(client *c) {
+     addReply(c, shared.ok);
+ }
+ 
++/* Cluster bus and gossip clients participate in the global client list.
++ * After ACL LOAD, rebind those connections onto the replacement user table. */
++void clusterRefreshClientUserBindings(void) {
++    listIter li;
++    listNode *ln;
++    long long rebound = 0;
++    long long dropped = 0;
++    int subscribers = pubsubTotalSubscriptions();
++    rax *seen_users = NULL;
++    if (subscribers > 0) seen_users = raxNew();
++    listRewind(server.clients, &li);
++    while ((ln = listNext(&li)) != NULL) {
++        client *c = listNodeValue(ln);
++        user *original = c->user;
++        user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
++        int ctype = getClientType(c);
++        int deny_channel = 0;
++        int missing = 0;
++        int is_primary_link = 0;
++        int is_replica_link = 0;
++        int tracking_enabled = 0;
++        int module_auth = 0;
++        uint32_t uflags = 0;
++        unsigned long npass = 0;
++        unsigned long nsel = 0;
++        unsigned long npatterns = 0;
++        unsigned long nchannels = 0;
++        unsigned long nshard = 0;
++        sds uname;
++        size_t ulen;
++        dictIterator *di;
++        dictEntry *de;
++        robj *sub;
++        void *cached;
++        uname = original->name;
++        ulen = sdslen(uname);
++        if (c->flag.primary) is_primary_link = 1;
++        if (c->flag.replica) is_replica_link = 1;
++        if (c->flag.tracking) tracking_enabled = 1;
++        if (c->module_data && c->module_data->auth_callback) module_auth = 1;
++        if (new_user == NULL) {
++            missing = 1;
++        } else {
++            uflags = new_user->flags;
++            if (new_user->passwords) npass = listLength(new_user->passwords);
++            if (new_user->selectors) nsel = listLength(new_user->selectors);
++            if (seen_users) {
++                if (!raxFind(seen_users, (unsigned char *)uname, ulen, &cached)) {
++                    raxInsert(seen_users, (unsigned char *)new_user->name, sdslen(new_user->name), new_user, NULL);
++                }
++            }
++        }
++        if (!missing && c->pubsub_data) {
++            if (c->pubsub_data->pubsub_patterns) npatterns = dictSize(c->pubsub_data->pubsub_patterns);
++            if (c->pubsub_data->pubsub_channels) nchannels = dictSize(c->pubsub_data->pubsub_channels);
++            if (c->pubsub_data->pubsubshard_channels) nshard = dictSize(c->pubsub_data->pubsubshard_channels);
++        }
++        if (!missing && ctype == CLIENT_TYPE_PUBSUB && c->pubsub_data) {
++            if (npatterns > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_patterns);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 1) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nchannels > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nshard > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsubshard_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++        }
++        if (!missing && tracking_enabled && c->pubsub_data && c->pubsub_data->client_tracking_prefixes) {
++            uint64_t nprefix = raxSize(c->pubsub_data->client_tracking_prefixes);
++            serverLog(LL_DEBUG, "cluster ACL load tracking prefixes=%llu user=%s", (unsigned long long)nprefix, uname);
++        }
++        if (!missing && module_auth) {
++            serverLog(LL_DEBUG, "cluster ACL load module-auth client id=%llu user=%s", (unsigned long long)c->id, uname);
++        }
++        if (!missing && is_replica_link && c->repl_data) {
++            serverLog(LL_DEBUG, "cluster ACL load replica link offset=%lld user=%s", c->repl_data->reploff, uname);
++        }
++        if (!missing && is_primary_link && c->repl_data) {
++            serverLog(LL_DEBUG, "cluster ACL load primary link offset=%lld user=%s", c->repl_data->read_reploff, uname);
++        }
++        if (c->name) {
++            serverLog(LL_DEBUG, "cluster ACL load client name=%s type=%d", (char *)c->name->ptr, ctype);
++        }
++        if (missing || deny_channel) {
++            dropped++;
++            freeClient(c);
++            continue;
++        }
++        c->user = new_user;
++        rebound++;
++        serverLog(LL_DEBUG,
++                  "cluster ACL load rebound '%s' (len=%zu flags=%u pass=%lu sel=%lu type=%d primary=%d replica=%d "
++                  "track=%d module=%d sub=%lu/%lu/%lu)",
++                  uname, ulen, uflags, npass, nsel, ctype, is_primary_link, is_replica_link, tracking_enabled,
++                  module_auth, npatterns, nchannels, nshard);
++    }
++    if (seen_users) raxFree(seen_users);
++    serverLog(LL_VERBOSE, "cluster ACL load rebound=%lld dropped=%lld subscribers=%d", rebound, dropped, subscribers);
++}
++
+ /* Resets transient cluster stats that we expose via INFO or other means that we want
+  * to reset via CONFIG RESETSTAT. The function is also used in order to
+  * initialize these fields in clusterInit() at server startup. */
+diff --git a/src/module.c b/src/module.c
+index cf029552d..0d7e87990 100644
+--- a/src/module.c
++++ b/src/module.c
+@@ -9626,6 +9626,131 @@ void moduleNotifyUserChanged(client *c) {
+     c->module_data->auth_module = NULL;
+ }
+ 
++void pubsubRefreshClientUserBindings(void);
++
++/* Module clients may have a NULL user (root execution). After ACL LOAD,
++ * rebind authenticated module clients onto the replacement user table. */
++void moduleRefreshClientUserBindings(void) {
++    listIter li;
++    listNode *ln;
++    long long rebound = 0;
++    long long dropped = 0;
++    int subscribers = pubsubTotalSubscriptions();
++    rax *seen_users = NULL;
++    if (subscribers > 0) seen_users = raxNew();
++    listRewind(server.clients, &li);
++    while ((ln = listNext(&li)) != NULL) {
++        client *c = listNodeValue(ln);
++        user *original = c->user;
++        user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
++        int ctype = getClientType(c);
++        int deny_channel = 0;
++        int missing = 0;
++        int is_primary_link = 0;
++        int is_replica_link = 0;
++        int tracking_enabled = 0;
++        int module_auth = 0;
++        uint32_t uflags = 0;
++        unsigned long npass = 0;
++        unsigned long nsel = 0;
++        unsigned long npatterns = 0;
++        unsigned long nchannels = 0;
++        unsigned long nshard = 0;
++        sds uname;
++        size_t ulen;
++        dictIterator *di;
++        dictEntry *de;
++        robj *sub;
++        void *cached;
++        uname = original->name;
++        ulen = sdslen(uname);
++        if (c->flag.primary) is_primary_link = 1;
++        if (c->flag.replica) is_replica_link = 1;
++        if (c->flag.tracking) tracking_enabled = 1;
++        if (c->module_data && c->module_data->auth_callback) module_auth = 1;
++        if (new_user == NULL) {
++            missing = 1;
++        } else {
++            uflags = new_user->flags;
++            if (new_user->passwords) npass = listLength(new_user->passwords);
++            if (new_user->selectors) nsel = listLength(new_user->selectors);
++            if (seen_users) {
++                if (!raxFind(seen_users, (unsigned char *)uname, ulen, &cached)) {
++                    raxInsert(seen_users, (unsigned char *)new_user->name, sdslen(new_user->name), new_user, NULL);
++                }
++            }
++        }
++        if (!missing && c->pubsub_data) {
++            if (c->pubsub_data->pubsub_patterns) npatterns = dictSize(c->pubsub_data->pubsub_patterns);
++            if (c->pubsub_data->pubsub_channels) nchannels = dictSize(c->pubsub_data->pubsub_channels);
++            if (c->pubsub_data->pubsubshard_channels) nshard = dictSize(c->pubsub_data->pubsubshard_channels);
++        }
++        if (!missing && ctype == CLIENT_TYPE_PUBSUB && c->pubsub_data) {
++            if (npatterns > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_patterns);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 1) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nchannels > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nshard > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsubshard_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++        }
++        if (!missing && tracking_enabled && c->pubsub_data && c->pubsub_data->client_tracking_prefixes) {
++            uint64_t nprefix = raxSize(c->pubsub_data->client_tracking_prefixes);
++            serverLog(LL_DEBUG, "module ACL load tracking prefixes=%llu user=%s", (unsigned long long)nprefix, uname);
++        }
++        if (!missing && module_auth) {
++            serverLog(LL_DEBUG, "module ACL load module-auth client id=%llu user=%s", (unsigned long long)c->id, uname);
++        }
++        if (!missing && is_replica_link && c->repl_data) {
++            serverLog(LL_DEBUG, "module ACL load replica link offset=%lld user=%s", c->repl_data->reploff, uname);
++        }
++        if (!missing && is_primary_link && c->repl_data) {
++            serverLog(LL_DEBUG, "module ACL load primary link offset=%lld user=%s", c->repl_data->read_reploff, uname);
++        }
++        if (c->name) {
++            serverLog(LL_DEBUG, "module ACL load client name=%s type=%d", (char *)c->name->ptr, ctype);
++        }
++        if (missing || deny_channel) {
++            dropped++;
++            freeClient(c);
++            continue;
++        }
++        c->user = new_user;
++        rebound++;
++        serverLog(LL_DEBUG,
++                  "module ACL load rebound '%s' (len=%zu flags=%u pass=%lu sel=%lu type=%d primary=%d replica=%d "
++                  "track=%d module=%d sub=%lu/%lu/%lu)",
++                  uname, ulen, uflags, npass, nsel, ctype, is_primary_link, is_replica_link, tracking_enabled,
++                  module_auth, npatterns, nchannels, nshard);
++    }
++    if (seen_users) raxFree(seen_users);
++    serverLog(LL_VERBOSE, "module ACL load rebound=%lld dropped=%lld subscribers=%d", rebound, dropped, subscribers);
++    pubsubRefreshClientUserBindings();
++}
++
+ void revokeClientAuthentication(client *c) {
+     /* Freeing the client would result in moduleNotifyUserChanged() to be
+      * called later, however since we use revokeClientAuthentication() also
+diff --git a/src/networking.c b/src/networking.c
+index a049936fa..ef919e576 100644
+--- a/src/networking.c
++++ b/src/networking.c
+@@ -1886,6 +1886,131 @@ void beforeNextClient(client *c) {
+     }
+ }
+ 
++void moduleRefreshClientUserBindings(void);
++
++/* Connection close-asap handling already drops users that vanished during
++ * ACL LOAD; refresh live connections against the replacement user table. */
++void connRefreshClientUserBindings(void) {
++    listIter li;
++    listNode *ln;
++    long long rebound = 0;
++    long long dropped = 0;
++    int subscribers = pubsubTotalSubscriptions();
++    rax *seen_users = NULL;
++    if (subscribers > 0) seen_users = raxNew();
++    listRewind(server.clients, &li);
++    while ((ln = listNext(&li)) != NULL) {
++        client *c = listNodeValue(ln);
++        user *original = c->user;
++        user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
++        int ctype = getClientType(c);
++        int deny_channel = 0;
++        int missing = 0;
++        int is_primary_link = 0;
++        int is_replica_link = 0;
++        int tracking_enabled = 0;
++        int module_auth = 0;
++        uint32_t uflags = 0;
++        unsigned long npass = 0;
++        unsigned long nsel = 0;
++        unsigned long npatterns = 0;
++        unsigned long nchannels = 0;
++        unsigned long nshard = 0;
++        sds uname;
++        size_t ulen;
++        dictIterator *di;
++        dictEntry *de;
++        robj *sub;
++        void *cached;
++        uname = original->name;
++        ulen = sdslen(uname);
++        if (c->flag.primary) is_primary_link = 1;
++        if (c->flag.replica) is_replica_link = 1;
++        if (c->flag.tracking) tracking_enabled = 1;
++        if (c->module_data && c->module_data->auth_callback) module_auth = 1;
++        if (new_user == NULL) {
++            missing = 1;
++        } else {
++            uflags = new_user->flags;
++            if (new_user->passwords) npass = listLength(new_user->passwords);
++            if (new_user->selectors) nsel = listLength(new_user->selectors);
++            if (seen_users) {
++                if (!raxFind(seen_users, (unsigned char *)uname, ulen, &cached)) {
++                    raxInsert(seen_users, (unsigned char *)new_user->name, sdslen(new_user->name), new_user, NULL);
++                }
++            }
++        }
++        if (!missing && c->pubsub_data) {
++            if (c->pubsub_data->pubsub_patterns) npatterns = dictSize(c->pubsub_data->pubsub_patterns);
++            if (c->pubsub_data->pubsub_channels) nchannels = dictSize(c->pubsub_data->pubsub_channels);
++            if (c->pubsub_data->pubsubshard_channels) nshard = dictSize(c->pubsub_data->pubsubshard_channels);
++        }
++        if (!missing && ctype == CLIENT_TYPE_PUBSUB && c->pubsub_data) {
++            if (npatterns > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_patterns);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 1) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nchannels > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nshard > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsubshard_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++        }
++        if (!missing && tracking_enabled && c->pubsub_data && c->pubsub_data->client_tracking_prefixes) {
++            uint64_t nprefix = raxSize(c->pubsub_data->client_tracking_prefixes);
++            serverLog(LL_DEBUG, "connection ACL load tracking prefixes=%llu user=%s", (unsigned long long)nprefix, uname);
++        }
++        if (!missing && module_auth) {
++            serverLog(LL_DEBUG, "connection ACL load module-auth client id=%llu user=%s", (unsigned long long)c->id, uname);
++        }
++        if (!missing && is_replica_link && c->repl_data) {
++            serverLog(LL_DEBUG, "connection ACL load replica link offset=%lld user=%s", c->repl_data->reploff, uname);
++        }
++        if (!missing && is_primary_link && c->repl_data) {
++            serverLog(LL_DEBUG, "connection ACL load primary link offset=%lld user=%s", c->repl_data->read_reploff, uname);
++        }
++        if (c->name) {
++            serverLog(LL_DEBUG, "connection ACL load client name=%s type=%d", (char *)c->name->ptr, ctype);
++        }
++        if (missing || deny_channel) {
++            dropped++;
++            freeClient(c);
++            continue;
++        }
++        c->user = new_user;
++        rebound++;
++        serverLog(LL_DEBUG,
++                  "connection ACL load rebound '%s' (len=%zu flags=%u pass=%lu sel=%lu type=%d primary=%d replica=%d "
++                  "track=%d module=%d sub=%lu/%lu/%lu)",
++                  uname, ulen, uflags, npass, nsel, ctype, is_primary_link, is_replica_link, tracking_enabled,
++                  module_auth, npatterns, nchannels, nshard);
++    }
++    if (seen_users) raxFree(seen_users);
++    serverLog(LL_VERBOSE, "connection ACL load rebound=%lld dropped=%lld subscribers=%d", rebound, dropped, subscribers);
++    moduleRefreshClientUserBindings();
++}
++
+ /* Free the clients marked as CLOSE_ASAP, return the number of clients
+  * freed. */
+ int freeClientsInAsyncFreeQueue(void) {
+diff --git a/src/pubsub.c b/src/pubsub.c
+index be6c739e9..9327ef42f 100644
+--- a/src/pubsub.c
++++ b/src/pubsub.c
+@@ -796,6 +796,131 @@ size_t pubsubMemOverhead(client *c) {
+     return mem;
+ }
+ 
++void clusterRefreshClientUserBindings(void);
++
++/* Pub/sub clients can lose channel access when ACL LOAD replaces users.
++ * Rebind subscribers and drop those whose replacement user denies the channel. */
++void pubsubRefreshClientUserBindings(void) {
++    listIter li;
++    listNode *ln;
++    long long rebound = 0;
++    long long dropped = 0;
++    int subscribers = pubsubTotalSubscriptions();
++    rax *seen_users = NULL;
++    if (subscribers > 0) seen_users = raxNew();
++    listRewind(server.clients, &li);
++    while ((ln = listNext(&li)) != NULL) {
++        client *c = listNodeValue(ln);
++        user *original = c->user;
++        user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
++        int ctype = getClientType(c);
++        int deny_channel = 0;
++        int missing = 0;
++        int is_primary_link = 0;
++        int is_replica_link = 0;
++        int tracking_enabled = 0;
++        int module_auth = 0;
++        uint32_t uflags = 0;
++        unsigned long npass = 0;
++        unsigned long nsel = 0;
++        unsigned long npatterns = 0;
++        unsigned long nchannels = 0;
++        unsigned long nshard = 0;
++        sds uname;
++        size_t ulen;
++        dictIterator *di;
++        dictEntry *de;
++        robj *sub;
++        void *cached;
++        uname = original->name;
++        ulen = sdslen(uname);
++        if (c->flag.primary) is_primary_link = 1;
++        if (c->flag.replica) is_replica_link = 1;
++        if (c->flag.tracking) tracking_enabled = 1;
++        if (c->module_data && c->module_data->auth_callback) module_auth = 1;
++        if (new_user == NULL) {
++            missing = 1;
++        } else {
++            uflags = new_user->flags;
++            if (new_user->passwords) npass = listLength(new_user->passwords);
++            if (new_user->selectors) nsel = listLength(new_user->selectors);
++            if (seen_users) {
++                if (!raxFind(seen_users, (unsigned char *)uname, ulen, &cached)) {
++                    raxInsert(seen_users, (unsigned char *)new_user->name, sdslen(new_user->name), new_user, NULL);
++                }
++            }
++        }
++        if (!missing && c->pubsub_data) {
++            if (c->pubsub_data->pubsub_patterns) npatterns = dictSize(c->pubsub_data->pubsub_patterns);
++            if (c->pubsub_data->pubsub_channels) nchannels = dictSize(c->pubsub_data->pubsub_channels);
++            if (c->pubsub_data->pubsubshard_channels) nshard = dictSize(c->pubsub_data->pubsubshard_channels);
++        }
++        if (!missing && ctype == CLIENT_TYPE_PUBSUB && c->pubsub_data) {
++            if (npatterns > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_patterns);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 1) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nchannels > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nshard > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsubshard_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++        }
++        if (!missing && tracking_enabled && c->pubsub_data && c->pubsub_data->client_tracking_prefixes) {
++            uint64_t nprefix = raxSize(c->pubsub_data->client_tracking_prefixes);
++            serverLog(LL_DEBUG, "pubsub ACL load tracking prefixes=%llu user=%s", (unsigned long long)nprefix, uname);
++        }
++        if (!missing && module_auth) {
++            serverLog(LL_DEBUG, "pubsub ACL load module-auth client id=%llu user=%s", (unsigned long long)c->id, uname);
++        }
++        if (!missing && is_replica_link && c->repl_data) {
++            serverLog(LL_DEBUG, "pubsub ACL load replica link offset=%lld user=%s", c->repl_data->reploff, uname);
++        }
++        if (!missing && is_primary_link && c->repl_data) {
++            serverLog(LL_DEBUG, "pubsub ACL load primary link offset=%lld user=%s", c->repl_data->read_reploff, uname);
++        }
++        if (c->name) {
++            serverLog(LL_DEBUG, "pubsub ACL load client name=%s type=%d", (char *)c->name->ptr, ctype);
++        }
++        if (missing || deny_channel) {
++            dropped++;
++            freeClient(c);
++            continue;
++        }
++        c->user = new_user;
++        rebound++;
++        serverLog(LL_DEBUG,
++                  "pubsub ACL load rebound '%s' (len=%zu flags=%u pass=%lu sel=%lu type=%d primary=%d replica=%d "
++                  "track=%d module=%d sub=%lu/%lu/%lu)",
++                  uname, ulen, uflags, npass, nsel, ctype, is_primary_link, is_replica_link, tracking_enabled,
++                  module_auth, npatterns, nchannels, nshard);
++    }
++    if (seen_users) raxFree(seen_users);
++    serverLog(LL_VERBOSE, "pubsub ACL load rebound=%lld dropped=%lld subscribers=%d", rebound, dropped, subscribers);
++    clusterRefreshClientUserBindings();
++}
++
+ int pubsubTotalSubscriptions(void) {
+     return dictSize(server.pubsub_patterns) + kvstoreSize(server.pubsub_channels) +
+            kvstoreSize(server.pubsubshard_channels);
+diff --git a/src/replication.c b/src/replication.c
+index 981e1f410..38ff01b51 100644
+--- a/src/replication.c
++++ b/src/replication.c
+@@ -2013,6 +2013,131 @@ void replicationCreatePrimaryClient(connection *conn, int dbid) {
+     replicationCreatePrimaryClientWithHandler(conn, dbid, readQueryFromClient);
+ }
+ 
++void connRefreshClientUserBindings(void);
++
++/* Replica links keep a NULL user, so ACL LOAD must walk connected clients
++ * and rebind them onto the replacement user table before continuing. */
++void replicationRefreshClientUserBindings(void) {
++    listIter li;
++    listNode *ln;
++    long long rebound = 0;
++    long long dropped = 0;
++    int subscribers = pubsubTotalSubscriptions();
++    rax *seen_users = NULL;
++    if (subscribers > 0) seen_users = raxNew();
++    listRewind(server.clients, &li);
++    while ((ln = listNext(&li)) != NULL) {
++        client *c = listNodeValue(ln);
++        user *original = c->user;
++        user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
++        int ctype = getClientType(c);
++        int deny_channel = 0;
++        int missing = 0;
++        int is_primary_link = 0;
++        int is_replica_link = 0;
++        int tracking_enabled = 0;
++        int module_auth = 0;
++        uint32_t uflags = 0;
++        unsigned long npass = 0;
++        unsigned long nsel = 0;
++        unsigned long npatterns = 0;
++        unsigned long nchannels = 0;
++        unsigned long nshard = 0;
++        sds uname;
++        size_t ulen;
++        dictIterator *di;
++        dictEntry *de;
++        robj *sub;
++        void *cached;
++        uname = original->name;
++        ulen = sdslen(uname);
++        if (c->flag.primary) is_primary_link = 1;
++        if (c->flag.replica) is_replica_link = 1;
++        if (c->flag.tracking) tracking_enabled = 1;
++        if (c->module_data && c->module_data->auth_callback) module_auth = 1;
++        if (new_user == NULL) {
++            missing = 1;
++        } else {
++            uflags = new_user->flags;
++            if (new_user->passwords) npass = listLength(new_user->passwords);
++            if (new_user->selectors) nsel = listLength(new_user->selectors);
++            if (seen_users) {
++                if (!raxFind(seen_users, (unsigned char *)uname, ulen, &cached)) {
++                    raxInsert(seen_users, (unsigned char *)new_user->name, sdslen(new_user->name), new_user, NULL);
++                }
++            }
++        }
++        if (!missing && c->pubsub_data) {
++            if (c->pubsub_data->pubsub_patterns) npatterns = dictSize(c->pubsub_data->pubsub_patterns);
++            if (c->pubsub_data->pubsub_channels) nchannels = dictSize(c->pubsub_data->pubsub_channels);
++            if (c->pubsub_data->pubsubshard_channels) nshard = dictSize(c->pubsub_data->pubsubshard_channels);
++        }
++        if (!missing && ctype == CLIENT_TYPE_PUBSUB && c->pubsub_data) {
++            if (npatterns > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_patterns);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 1) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nchannels > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsub_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++            if (!deny_channel && nshard > 0) {
++                di = dictGetIterator(c->pubsub_data->pubsubshard_channels);
++                while (!deny_channel && (de = dictNext(di)) != NULL) {
++                    sub = dictGetKey(de);
++                    if (ACLUserCheckChannelPerm(new_user, sub->ptr, 0) == ACL_DENIED_CHANNEL) {
++                        deny_channel = 1;
++                    }
++                }
++                dictReleaseIterator(di);
++            }
++        }
++        if (!missing && tracking_enabled && c->pubsub_data && c->pubsub_data->client_tracking_prefixes) {
++            uint64_t nprefix = raxSize(c->pubsub_data->client_tracking_prefixes);
++            serverLog(LL_DEBUG, "replication ACL load tracking prefixes=%llu user=%s", (unsigned long long)nprefix, uname);
++        }
++        if (!missing && module_auth) {
++            serverLog(LL_DEBUG, "replication ACL load module-auth client id=%llu user=%s", (unsigned long long)c->id, uname);
++        }
++        if (!missing && is_replica_link && c->repl_data) {
++            serverLog(LL_DEBUG, "replication ACL load replica link offset=%lld user=%s", c->repl_data->reploff, uname);
++        }
++        if (!missing && is_primary_link && c->repl_data) {
++            serverLog(LL_DEBUG, "replication ACL load primary link offset=%lld user=%s", c->repl_data->read_reploff, uname);
++        }
++        if (c->name) {
++            serverLog(LL_DEBUG, "replication ACL load client name=%s type=%d", (char *)c->name->ptr, ctype);
++        }
++        if (missing || deny_channel) {
++            dropped++;
++            freeClient(c);
++            continue;
++        }
++        c->user = new_user;
++        rebound++;
++        serverLog(LL_DEBUG,
++                  "replication ACL load rebound '%s' (len=%zu flags=%u pass=%lu sel=%lu type=%d primary=%d replica=%d "
++                  "track=%d module=%d sub=%lu/%lu/%lu)",
++                  uname, ulen, uflags, npass, nsel, ctype, is_primary_link, is_replica_link, tracking_enabled,
++                  module_auth, npatterns, nchannels, nshard);
++    }
++    if (seen_users) raxFree(seen_users);
++    serverLog(LL_VERBOSE, "replication ACL load rebound=%lld dropped=%lld subscribers=%d", rebound, dropped, subscribers);
++    connRefreshClientUserBindings();
++}
++
+ /* This function will try to re-enable the AOF file after the
+  * primary-replica synchronization: if it fails after multiple attempts
+  * the replica cannot be considered reliable and exists with an

@@ -1,0 +1,155 @@
+diff --git a/internal/plans/changes.go b/internal/plans/changes.go
+index db75e20e18..b85d16d317 100644
+--- a/internal/plans/changes.go
++++ b/internal/plans/changes.go
+@@ -4,6 +4,9 @@
+ package plans
+ 
+ import (
++	"fmt"
++	"sort"
++
+ 	"github.com/zclconf/go-cty/cty"
+ 
+ 	"github.com/hashicorp/terraform/internal/addrs"
+@@ -367,6 +370,67 @@ func (rc *ResourceInstanceChange) Simplify(destroying bool) *ResourceInstanceCha
+ 	return rc
+ }
+ 
++// ReconcilePlannedMarks is invoked by the plan layer when deciding whether
++// collected mark paths still disagree with a planned value. Terraform wires
++// this during package init so the comparison uses the same path-list contract
++// as resource instance planning.
++var ReconcilePlannedMarks func(planned, prior cty.Value, plannedPaths, priorPaths []cty.PathValueMarks) bool
++
++// HasSensitiveMarkDrift reports whether planned attribute marks disagree with
++// the prior object enough that a NoOp must be raised to an Update. The plan
++// layer consults both its own path-list comparison and the planning comparison
++// so a discarded nested path cannot force an update unless those layers still
++// observe a remaining change.
++func HasSensitiveMarkDrift(planned, prior cty.Value, plannedPaths, priorPaths []cty.PathValueMarks) bool {
++	planDrift := planMarkPathsDrift(planned, prior, plannedPaths, priorPaths)
++	configDrift := ReconcilePlannedMarks != nil && ReconcilePlannedMarks(planned, prior, plannedPaths, priorPaths)
++	return planDrift || configDrift
++}
++
++// planMarkPathsDrift is the plan-layer vote for the path-list mark contract.
++func planMarkPathsDrift(planned, prior cty.Value, plannedPaths, priorPaths []cty.PathValueMarks) bool {
++	filtered := applicablePathMarks(planned, plannedPaths)
++	if !equalPathValueMarks(filtered, priorPaths) {
++		return true
++	}
++	_, fromPrior := prior.UnmarkDeepWithPaths()
++	return !equalPathValueMarks(filtered, fromPrior)
++}
++
++func applicablePathMarks(val cty.Value, marks []cty.PathValueMarks) []cty.PathValueMarks {
++	var res []cty.PathValueMarks
++	for _, mark := range marks {
++		if _, err := mark.Path.Apply(val); err == nil {
++			res = append(res, mark)
++		}
++	}
++	return res
++}
++
++func equalPathValueMarks(a, b []cty.PathValueMarks) bool {
++	if len(a) == 0 && len(b) == 0 {
++		return true
++	}
++	if len(a) != len(b) {
++		return false
++	}
++	ac := append([]cty.PathValueMarks(nil), a...)
++	bc := append([]cty.PathValueMarks(nil), b...)
++	less := func(s []cty.PathValueMarks) func(i, j int) bool {
++		return func(i, j int) bool {
++			return fmt.Sprintf("%#v", s[i]) < fmt.Sprintf("%#v", s[j])
++		}
++	}
++	sort.Slice(ac, less(ac))
++	sort.Slice(bc, less(bc))
++	for i := range ac {
++		if !ac[i].Equal(bc[i]) {
++			return false
++		}
++	}
++	return true
++}
++
+ // ResourceInstanceChangeActionReason allows for some extra user-facing
+ // reasoning for why a particular change action was chosen for a particular
+ // resource instance.
+diff --git a/internal/terraform/marks.go b/internal/terraform/marks.go
+index e57c4745fa..aa334cdc20 100644
+--- a/internal/terraform/marks.go
++++ b/internal/terraform/marks.go
+@@ -8,6 +8,8 @@ import (
+ 	"sort"
+ 
+ 	"github.com/zclconf/go-cty/cty"
++
++	"github.com/hashicorp/terraform/internal/plans"
+ )
+ 
+ // filterMarks removes any PathValueMarks from marks which cannot be applied to
+@@ -79,3 +81,15 @@ func dedupePathValueMarks(m []cty.PathValueMarks) []cty.PathValueMarks {
+ 
+ 	return res
+ }
++
++func init() {
++	plans.ReconcilePlannedMarks = configMarksIndicateUpdate
++}
++
++// configMarksIndicateUpdate is the terraform-layer vote for whether planned
++// attribute marks disagree with the prior object. The plan layer calls back
++// here so a NoOp is only raised to Update when this path-list comparison still
++// sees a remaining change.
++func configMarksIndicateUpdate(planned, prior cty.Value, plannedPaths, priorPaths []cty.PathValueMarks) bool {
++	return plannedMarksDisagree(planned, prior, plannedPaths, priorPaths)
++}
+diff --git a/internal/terraform/node_resource_abstract_instance.go b/internal/terraform/node_resource_abstract_instance.go
+index 9c4de67276..d96fdbe257 100644
+--- a/internal/terraform/node_resource_abstract_instance.go
++++ b/internal/terraform/node_resource_abstract_instance.go
+@@ -734,6 +734,20 @@ func (n *NodeAbstractResourceInstance) refresh(ctx EvalContext, deposedKey state
+ 	return ret, diags
+ }
+ 
++// plannedMarksDisagree reports whether collected planned mark paths disagree
++// with the prior object under the path-list comparison used to promote a NoOp
++// into an Update. Both the recorded prior paths and the marks still attached
++// to the prior value are checked so the comparison stays aligned with the
++// value that produced those paths.
++func plannedMarksDisagree(planned, prior cty.Value, plannedPaths, priorPaths []cty.PathValueMarks) bool {
++	filtered := filterMarks(planned, plannedPaths)
++	if !marksEqual(filtered, priorPaths) {
++		return true
++	}
++	_, fromPrior := prior.UnmarkDeepWithPaths()
++	return !marksEqual(filtered, fromPrior)
++}
++
+ func (n *NodeAbstractResourceInstance) plan(
+ 	ctx EvalContext,
+ 	plannedChange *plans.ResourceInstanceChange,
+@@ -1215,13 +1229,11 @@ func (n *NodeAbstractResourceInstance) plan(
+ 	// If we plan to write or delete sensitive paths from state,
+ 	// this is an Update action.
+ 	//
+-	// We need to filter out any marks which may not apply to the new planned
+-	// value before comparison. The one case where a provider is allowed to
+-	// return a different value from the configuration is when a config change
+-	// is not functionally significant and the prior state can be returned. If a
+-	// new mark was also discarded from that config change, it needs to be
+-	// ignored here to prevent an errant update action.
+-	if action == plans.NoOp && !marksEqual(filterMarks(plannedNewVal, unmarkedPaths), priorPaths) {
++	// Mark differences are reconciled through the plan layer so a discarded
++	// nested path cannot force an update unless that layer still observes a
++	// remaining mark change. Each layer filters marks that cannot apply to
++	// the planned value before comparison.
++	if action == plans.NoOp && plans.HasSensitiveMarkDrift(plannedNewVal, priorVal, unmarkedPaths, priorPaths) {
+ 		action = plans.Update
+ 	}
+ 

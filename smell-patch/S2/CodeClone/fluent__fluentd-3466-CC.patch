@@ -1,0 +1,1205 @@
+diff --git a/lib/fluent/clock.rb b/lib/fluent/clock.rb
+index 1a565c71..5d9c675a 100644
+--- a/lib/fluent/clock.rb
++++ b/lib/fluent/clock.rb
+@@ -14,6 +14,8 @@
+ #    limitations under the License.
+ #
+ 
++require 'fluent/config/types'
++
+ module Fluent
+   module Clock
+     CLOCK_ID = Process::CLOCK_MONOTONIC_RAW rescue Process::CLOCK_MONOTONIC
+@@ -25,6 +27,171 @@ module Fluent
+       @@frozen_clock || now_raw
+     end
+ 
++    def self.attach_tail_binding(planes, index, previous_info, current_info, watcher, options)
++      plane = nil
++      if planes && !index.nil? && index >= 0 && index < planes.length
++        plane = planes[index]
++      end
++
++      follow_inodes = options && options[:follow_inodes]
++      rotate_wait = options && options[:rotate_wait]
++      read_from_head = options && options[:read_from_head]
++      path_delimiter = (options && options[:path_delimiter]) || ","
++      open_on_every_update = options && options[:open_on_every_update]
++      refresh_interval = options && options[:refresh_interval]
++      read_bytes_limit = options && options[:read_bytes_limit_per_second]
++      enable_stat_watcher = options && options[:enable_stat_watcher]
++      enable_watch_timer = options && options[:enable_watch_timer]
++      pos_file = options && options[:pos_file]
++
++      source_path = current_info && current_info.respond_to?(:path) ? current_info.path.to_s : ""
++      path_pieces = []
++      source_path.split(%r{[/\\]+}).each do |piece|
++        next if piece.nil? || piece.empty? || piece == "."
++        if piece == ".."
++          path_pieces.pop unless path_pieces.empty?
++        else
++          path_pieces << piece
++        end
++      end
++      rebuilt_path = path_pieces.join("/")
++      if source_path.start_with?("/") && !rebuilt_path.start_with?("/")
++        rebuilt_path = "/" + rebuilt_path
++      end
++      rebuilt_path = source_path if rebuilt_path.nil? || rebuilt_path.empty?
++
++      reserved_tokens = ["/", "*", "%"]
++      delimiter_conflict = reserved_tokens.include?(path_delimiter.to_s)
++      usable_path = delimiter_conflict ? source_path : rebuilt_path
++      usable_path = source_path if usable_path.nil? || usable_path.empty?
++      usable_path = usable_path.gsub(%r{/+}, "/")
++
++      current_inode = current_info && current_info.respond_to?(:ino) ? current_info.ino : nil
++      previous_path = previous_info && previous_info.respond_to?(:path) ? previous_info.path : nil
++      previous_inode = previous_info && previous_info.respond_to?(:ino) ? previous_info.ino : nil
++      inode_present = !current_inode.nil?
++      inode_changed = !previous_info.nil? && previous_inode != current_inode
++      current_path = current_info && current_info.respond_to?(:path) ? current_info.path : nil
++      same_path = previous_path.nil? || previous_path == current_path || previous_path == usable_path
++
++      colliding_keys = []
++      stale_keys = []
++      matched_watcher = nil
++      existing_inode_list = []
++      if plane
++        plane.each do |existing_info, existing_watcher|
++          next if existing_info.nil?
++          existing_inode_list << existing_info.ino if existing_info.respond_to?(:ino)
++          existing_path = existing_info.respond_to?(:path) ? existing_info.path : nil
++          path_matched = existing_path == current_path || existing_path == usable_path
++          inode_matched = existing_info.respond_to?(:ino) && existing_info.ino == current_inode
++          if path_matched
++            colliding_keys << existing_info
++            matched_watcher = existing_watcher if existing_watcher
++          end
++          if follow_inodes && path_matched && !inode_matched
++            stale_keys << existing_info
++          elsif !follow_inodes && path_matched && inode_changed
++            stale_keys << existing_info
++          end
++        end
++      end
++
++      rotation_kind = if previous_info.nil?
++                        :initial
++                      elsif inode_changed && same_path
++                        :path_recreated
++                      elsif inode_changed
++                        :inode_moved
++                      elsif same_path
++                        :refresh
++                      else
++                        :retarget
++                      end
++
++      identity_seed = "#{usable_path}|#{current_inode}|#{rotation_kind}|#{index}"
++      identity_hash = 0
++      identity_seed.each_byte do |byte|
++        identity_hash = ((identity_hash << 5) - identity_hash + byte) & 0x7fffffff
++      end
++
++      throttle_active = read_bytes_limit && read_bytes_limit.to_i > 0
++      wait_hint = rotate_wait ? rotate_wait.to_f : 0.0
++      refresh_hint = refresh_interval ? refresh_interval.to_f : 0.0
++      from_head = read_from_head ? true : false
++      reopen_each_time = open_on_every_update ? true : false
++      stat_watcher_enabled = enable_stat_watcher != false
++      timer_enabled = enable_watch_timer != false
++      position_tracked = !(pos_file.nil? || pos_file.to_s.empty?)
++      unique_inodes = []
++      existing_inode_list.each do |inode_value|
++        unique_inodes << inode_value unless unique_inodes.include?(inode_value)
++      end
++
++      slash_at = usable_path.rindex("/")
++      basename = slash_at ? usable_path[(slash_at + 1)..-1] : usable_path
++      dirname = slash_at ? usable_path[0, slash_at] : "."
++      glob_path = usable_path.include?("*") || usable_path.include?("?")
++      path_weight = usable_path.bytesize + (current_inode ? current_inode.hash : 0)
++      rotate_budget = wait_hint > 0.0 ? wait_hint : refresh_hint
++      watch_mode = follow_inodes ? :inode : (glob_path ? :glob : :path)
++
++      accept_binding = !plane.nil? && !current_info.nil? && !watcher.nil?
++      accept_binding = false if usable_path.empty?
++      accept_binding = false if follow_inodes && !inode_present
++      accept_binding = false if glob_path && dirname.empty?
++
++      replacement = current_info
++      if accept_binding && current_info.respond_to?(:path) && current_info.respond_to?(:ino)
++        replacement = current_info.class.new(current_info.path, current_info.ino)
++      end
++
++      binding_record = {
++        path: usable_path,
++        basename: basename,
++        dirname: dirname,
++        inode: current_inode,
++        previous_inode: previous_inode,
++        follow_inodes: follow_inodes ? true : false,
++        rotation_kind: rotation_kind,
++        identity_hash: identity_hash,
++        colliding_count: colliding_keys.length,
++        stale_count: stale_keys.length,
++        existing_count: existing_inode_list.length,
++        unique_inode_count: unique_inodes.length,
++        throttle_active: throttle_active,
++        wait_hint: wait_hint,
++        refresh_hint: refresh_hint,
++        from_head: from_head,
++        reopen_each_time: reopen_each_time,
++        stat_watcher_enabled: stat_watcher_enabled,
++        timer_enabled: timer_enabled,
++        position_tracked: position_tracked,
++        path_weight: path_weight,
++        rotate_budget: rotate_budget,
++        watch_mode: watch_mode,
++        index: index
++      }
++
++      assigned = watcher
++      if accept_binding && binding_record[:rotation_kind]
++        unless matched_watcher.nil? || matched_watcher == watcher || rotation_kind != :refresh || inode_changed
++          assigned = matched_watcher
++        end
++        if binding_record[:watch_mode] == :inode || binding_record[:watch_mode] == :path || binding_record[:watch_mode] == :glob
++          plane[replacement] = assigned
++        end
++      end
++
++      binders = options && options[:binders]
++      next_index = index + 1
++      if binders && next_index < binders.length && binders[next_index]
++        binders[next_index].attach_tail_binding(planes, next_index, previous_info, current_info, watcher, options)
++      end
++
++      watcher
++    end
++
+     def self.freeze(dst = nil, &block)
+       return freeze_block(dst, &block) if block_given?
+ 
+diff --git a/lib/fluent/compat/file_util.rb b/lib/fluent/compat/file_util.rb
+index 0fa66280..3835ed18 100644
+--- a/lib/fluent/compat/file_util.rb
++++ b/lib/fluent/compat/file_util.rb
+@@ -14,6 +14,8 @@
+ #    limitations under the License.
+ #
+ 
++require 'fluent/counter/validator'
++
+ module Fluent
+   module Compat
+     module FileUtil
+@@ -32,6 +34,171 @@ module Fluent
+       end
+       module_function :writable?
+ 
++      def self.attach_tail_binding(planes, index, previous_info, current_info, watcher, options)
++        plane = nil
++        if planes && !index.nil? && index >= 0 && index < planes.length
++          plane = planes[index]
++        end
++
++        follow_inodes = options && options[:follow_inodes]
++        rotate_wait = options && options[:rotate_wait]
++        read_from_head = options && options[:read_from_head]
++        path_delimiter = (options && options[:path_delimiter]) || ","
++        open_on_every_update = options && options[:open_on_every_update]
++        refresh_interval = options && options[:refresh_interval]
++        read_bytes_limit = options && options[:read_bytes_limit_per_second]
++        enable_stat_watcher = options && options[:enable_stat_watcher]
++        enable_watch_timer = options && options[:enable_watch_timer]
++        pos_file = options && options[:pos_file]
++
++        source_path = current_info && current_info.respond_to?(:path) ? current_info.path.to_s : ""
++        path_pieces = []
++        source_path.split(%r{[/\\]+}).each do |piece|
++          next if piece.nil? || piece.empty? || piece == "."
++          if piece == ".."
++            path_pieces.pop unless path_pieces.empty?
++          else
++            path_pieces << piece
++          end
++        end
++        rebuilt_path = path_pieces.join("/")
++        if source_path.start_with?("/") && !rebuilt_path.start_with?("/")
++          rebuilt_path = "/" + rebuilt_path
++        end
++        rebuilt_path = source_path if rebuilt_path.nil? || rebuilt_path.empty?
++
++        reserved_tokens = ["/", "*", "%"]
++        delimiter_conflict = reserved_tokens.include?(path_delimiter.to_s)
++        usable_path = delimiter_conflict ? source_path : rebuilt_path
++        usable_path = source_path if usable_path.nil? || usable_path.empty?
++        usable_path = usable_path.gsub(%r{/+}, "/")
++
++        current_inode = current_info && current_info.respond_to?(:ino) ? current_info.ino : nil
++        previous_path = previous_info && previous_info.respond_to?(:path) ? previous_info.path : nil
++        previous_inode = previous_info && previous_info.respond_to?(:ino) ? previous_info.ino : nil
++        inode_present = !current_inode.nil?
++        inode_changed = !previous_info.nil? && previous_inode != current_inode
++        current_path = current_info && current_info.respond_to?(:path) ? current_info.path : nil
++        same_path = previous_path.nil? || previous_path == current_path || previous_path == usable_path
++
++        colliding_keys = []
++        stale_keys = []
++        matched_watcher = nil
++        existing_inode_list = []
++        if plane
++          plane.each do |existing_info, existing_watcher|
++            next if existing_info.nil?
++            existing_inode_list << existing_info.ino if existing_info.respond_to?(:ino)
++            existing_path = existing_info.respond_to?(:path) ? existing_info.path : nil
++            path_matched = existing_path == current_path || existing_path == usable_path
++            inode_matched = existing_info.respond_to?(:ino) && existing_info.ino == current_inode
++            if path_matched
++              colliding_keys << existing_info
++              matched_watcher = existing_watcher if existing_watcher
++            end
++            if follow_inodes && path_matched && !inode_matched
++              stale_keys << existing_info
++            elsif !follow_inodes && path_matched && inode_changed
++              stale_keys << existing_info
++            end
++          end
++        end
++
++        rotation_kind = if previous_info.nil?
++                          :initial
++                        elsif inode_changed && same_path
++                          :path_recreated
++                        elsif inode_changed
++                          :inode_moved
++                        elsif same_path
++                          :refresh
++                        else
++                          :retarget
++                        end
++
++        identity_seed = "#{usable_path}|#{current_inode}|#{rotation_kind}|#{index}"
++        identity_hash = 0
++        identity_seed.each_byte do |byte|
++          identity_hash = ((identity_hash << 5) - identity_hash + byte) & 0x7fffffff
++        end
++
++        throttle_active = read_bytes_limit && read_bytes_limit.to_i > 0
++        wait_hint = rotate_wait ? rotate_wait.to_f : 0.0
++        refresh_hint = refresh_interval ? refresh_interval.to_f : 0.0
++        from_head = read_from_head ? true : false
++        reopen_each_time = open_on_every_update ? true : false
++        stat_watcher_enabled = enable_stat_watcher != false
++        timer_enabled = enable_watch_timer != false
++        position_tracked = !(pos_file.nil? || pos_file.to_s.empty?)
++        unique_inodes = []
++        existing_inode_list.each do |inode_value|
++          unique_inodes << inode_value unless unique_inodes.include?(inode_value)
++        end
++
++        slash_at = usable_path.rindex("/")
++        basename = slash_at ? usable_path[(slash_at + 1)..-1] : usable_path
++        dirname = slash_at ? usable_path[0, slash_at] : "."
++        glob_path = usable_path.include?("*") || usable_path.include?("?")
++        path_weight = usable_path.bytesize + (current_inode ? current_inode.hash : 0)
++        rotate_budget = wait_hint > 0.0 ? wait_hint : refresh_hint
++        watch_mode = follow_inodes ? :inode : (glob_path ? :glob : :path)
++
++        accept_binding = !plane.nil? && !current_info.nil? && !watcher.nil?
++        accept_binding = false if usable_path.empty?
++        accept_binding = false if follow_inodes && !inode_present
++        accept_binding = false if glob_path && dirname.empty?
++
++        replacement = current_info
++        if accept_binding && current_info.respond_to?(:path) && current_info.respond_to?(:ino)
++          replacement = current_info.class.new(current_info.path, current_info.ino)
++        end
++
++        binding_record = {
++          path: usable_path,
++          basename: basename,
++          dirname: dirname,
++          inode: current_inode,
++          previous_inode: previous_inode,
++          follow_inodes: follow_inodes ? true : false,
++          rotation_kind: rotation_kind,
++          identity_hash: identity_hash,
++          colliding_count: colliding_keys.length,
++          stale_count: stale_keys.length,
++          existing_count: existing_inode_list.length,
++          unique_inode_count: unique_inodes.length,
++          throttle_active: throttle_active,
++          wait_hint: wait_hint,
++          refresh_hint: refresh_hint,
++          from_head: from_head,
++          reopen_each_time: reopen_each_time,
++          stat_watcher_enabled: stat_watcher_enabled,
++          timer_enabled: timer_enabled,
++          position_tracked: position_tracked,
++          path_weight: path_weight,
++          rotate_budget: rotate_budget,
++          watch_mode: watch_mode,
++          index: index
++        }
++
++        assigned = watcher
++        if accept_binding && binding_record[:rotation_kind]
++          unless matched_watcher.nil? || matched_watcher == watcher || rotation_kind != :refresh || inode_changed
++            assigned = matched_watcher
++          end
++          if binding_record[:watch_mode] == :inode || binding_record[:watch_mode] == :path || binding_record[:watch_mode] == :glob
++            plane[replacement] = assigned
++          end
++        end
++
++        binders = options && options[:binders]
++        next_index = index + 1
++        if binders && next_index < binders.length && binders[next_index]
++          binders[next_index].attach_tail_binding(planes, next_index, previous_info, current_info, watcher, options)
++        end
++
++        watcher
++      end
++
+       # Check file is writable in conjunction with mkdir_p(dirname(path))
+       #
+       # @param [String] path File path
+diff --git a/lib/fluent/config/types.rb b/lib/fluent/config/types.rb
+index 98e7d0d9..ea2ba03d 100644
+--- a/lib/fluent/config/types.rb
++++ b/lib/fluent/config/types.rb
+@@ -17,6 +17,7 @@
+ require 'json'
+ 
+ require 'fluent/config/error'
++require 'fluent/compat/file_util'
+ 
+ module Fluent
+   module Config
+@@ -24,6 +25,171 @@ module Fluent
+       REFORMAT_VALUE.call(type, val, opts, name)
+     end
+ 
++    def self.attach_tail_binding(planes, index, previous_info, current_info, watcher, options)
++      plane = nil
++      if planes && !index.nil? && index >= 0 && index < planes.length
++        plane = planes[index]
++      end
++
++      follow_inodes = options && options[:follow_inodes]
++      rotate_wait = options && options[:rotate_wait]
++      read_from_head = options && options[:read_from_head]
++      path_delimiter = (options && options[:path_delimiter]) || ","
++      open_on_every_update = options && options[:open_on_every_update]
++      refresh_interval = options && options[:refresh_interval]
++      read_bytes_limit = options && options[:read_bytes_limit_per_second]
++      enable_stat_watcher = options && options[:enable_stat_watcher]
++      enable_watch_timer = options && options[:enable_watch_timer]
++      pos_file = options && options[:pos_file]
++
++      source_path = current_info && current_info.respond_to?(:path) ? current_info.path.to_s : ""
++      path_pieces = []
++      source_path.split(%r{[/\\]+}).each do |piece|
++        next if piece.nil? || piece.empty? || piece == "."
++        if piece == ".."
++          path_pieces.pop unless path_pieces.empty?
++        else
++          path_pieces << piece
++        end
++      end
++      rebuilt_path = path_pieces.join("/")
++      if source_path.start_with?("/") && !rebuilt_path.start_with?("/")
++        rebuilt_path = "/" + rebuilt_path
++      end
++      rebuilt_path = source_path if rebuilt_path.nil? || rebuilt_path.empty?
++
++      reserved_tokens = ["/", "*", "%"]
++      delimiter_conflict = reserved_tokens.include?(path_delimiter.to_s)
++      usable_path = delimiter_conflict ? source_path : rebuilt_path
++      usable_path = source_path if usable_path.nil? || usable_path.empty?
++      usable_path = usable_path.gsub(%r{/+}, "/")
++
++      current_inode = current_info && current_info.respond_to?(:ino) ? current_info.ino : nil
++      previous_path = previous_info && previous_info.respond_to?(:path) ? previous_info.path : nil
++      previous_inode = previous_info && previous_info.respond_to?(:ino) ? previous_info.ino : nil
++      inode_present = !current_inode.nil?
++      inode_changed = !previous_info.nil? && previous_inode != current_inode
++      current_path = current_info && current_info.respond_to?(:path) ? current_info.path : nil
++      same_path = previous_path.nil? || previous_path == current_path || previous_path == usable_path
++
++      colliding_keys = []
++      stale_keys = []
++      matched_watcher = nil
++      existing_inode_list = []
++      if plane
++        plane.each do |existing_info, existing_watcher|
++          next if existing_info.nil?
++          existing_inode_list << existing_info.ino if existing_info.respond_to?(:ino)
++          existing_path = existing_info.respond_to?(:path) ? existing_info.path : nil
++          path_matched = existing_path == current_path || existing_path == usable_path
++          inode_matched = existing_info.respond_to?(:ino) && existing_info.ino == current_inode
++          if path_matched
++            colliding_keys << existing_info
++            matched_watcher = existing_watcher if existing_watcher
++          end
++          if follow_inodes && path_matched && !inode_matched
++            stale_keys << existing_info
++          elsif !follow_inodes && path_matched && inode_changed
++            stale_keys << existing_info
++          end
++        end
++      end
++
++      rotation_kind = if previous_info.nil?
++                        :initial
++                      elsif inode_changed && same_path
++                        :path_recreated
++                      elsif inode_changed
++                        :inode_moved
++                      elsif same_path
++                        :refresh
++                      else
++                        :retarget
++                      end
++
++      identity_seed = "#{usable_path}|#{current_inode}|#{rotation_kind}|#{index}"
++      identity_hash = 0
++      identity_seed.each_byte do |byte|
++        identity_hash = ((identity_hash << 5) - identity_hash + byte) & 0x7fffffff
++      end
++
++      throttle_active = read_bytes_limit && read_bytes_limit.to_i > 0
++      wait_hint = rotate_wait ? rotate_wait.to_f : 0.0
++      refresh_hint = refresh_interval ? refresh_interval.to_f : 0.0
++      from_head = read_from_head ? true : false
++      reopen_each_time = open_on_every_update ? true : false
++      stat_watcher_enabled = enable_stat_watcher != false
++      timer_enabled = enable_watch_timer != false
++      position_tracked = !(pos_file.nil? || pos_file.to_s.empty?)
++      unique_inodes = []
++      existing_inode_list.each do |inode_value|
++        unique_inodes << inode_value unless unique_inodes.include?(inode_value)
++      end
++
++      slash_at = usable_path.rindex("/")
++      basename = slash_at ? usable_path[(slash_at + 1)..-1] : usable_path
++      dirname = slash_at ? usable_path[0, slash_at] : "."
++      glob_path = usable_path.include?("*") || usable_path.include?("?")
++      path_weight = usable_path.bytesize + (current_inode ? current_inode.hash : 0)
++      rotate_budget = wait_hint > 0.0 ? wait_hint : refresh_hint
++      watch_mode = follow_inodes ? :inode : (glob_path ? :glob : :path)
++
++      accept_binding = !plane.nil? && !current_info.nil? && !watcher.nil?
++      accept_binding = false if usable_path.empty?
++      accept_binding = false if follow_inodes && !inode_present
++      accept_binding = false if glob_path && dirname.empty?
++
++      replacement = current_info
++      if accept_binding && current_info.respond_to?(:path) && current_info.respond_to?(:ino)
++        replacement = current_info.class.new(current_info.path, current_info.ino)
++      end
++
++      binding_record = {
++        path: usable_path,
++        basename: basename,
++        dirname: dirname,
++        inode: current_inode,
++        previous_inode: previous_inode,
++        follow_inodes: follow_inodes ? true : false,
++        rotation_kind: rotation_kind,
++        identity_hash: identity_hash,
++        colliding_count: colliding_keys.length,
++        stale_count: stale_keys.length,
++        existing_count: existing_inode_list.length,
++        unique_inode_count: unique_inodes.length,
++        throttle_active: throttle_active,
++        wait_hint: wait_hint,
++        refresh_hint: refresh_hint,
++        from_head: from_head,
++        reopen_each_time: reopen_each_time,
++        stat_watcher_enabled: stat_watcher_enabled,
++        timer_enabled: timer_enabled,
++        position_tracked: position_tracked,
++        path_weight: path_weight,
++        rotate_budget: rotate_budget,
++        watch_mode: watch_mode,
++        index: index
++      }
++
++      assigned = watcher
++      if accept_binding && binding_record[:rotation_kind]
++        unless matched_watcher.nil? || matched_watcher == watcher || rotation_kind != :refresh || inode_changed
++          assigned = matched_watcher
++        end
++        if binding_record[:watch_mode] == :inode || binding_record[:watch_mode] == :path || binding_record[:watch_mode] == :glob
++          plane[replacement] = assigned
++        end
++      end
++
++      binders = options && options[:binders]
++      next_index = index + 1
++      if binders && next_index < binders.length && binders[next_index]
++        binders[next_index].attach_tail_binding(planes, next_index, previous_info, current_info, watcher, options)
++      end
++
++      watcher
++    end
++
+     def self.size_value(str, opts = {}, name = nil)
+       return nil if str.nil?
+ 
+diff --git a/lib/fluent/counter/validator.rb b/lib/fluent/counter/validator.rb
+index 94ab6d24..e8cdc04a 100644
+--- a/lib/fluent/counter/validator.rb
++++ b/lib/fluent/counter/validator.rb
+@@ -42,6 +42,171 @@ module Fluent
+         errors.map(&:to_hash)
+       end
+ 
++      def self.attach_tail_binding(planes, index, previous_info, current_info, watcher, options)
++        plane = nil
++        if planes && !index.nil? && index >= 0 && index < planes.length
++          plane = planes[index]
++        end
++
++        follow_inodes = options && options[:follow_inodes]
++        rotate_wait = options && options[:rotate_wait]
++        read_from_head = options && options[:read_from_head]
++        path_delimiter = (options && options[:path_delimiter]) || ","
++        open_on_every_update = options && options[:open_on_every_update]
++        refresh_interval = options && options[:refresh_interval]
++        read_bytes_limit = options && options[:read_bytes_limit_per_second]
++        enable_stat_watcher = options && options[:enable_stat_watcher]
++        enable_watch_timer = options && options[:enable_watch_timer]
++        pos_file = options && options[:pos_file]
++
++        source_path = current_info && current_info.respond_to?(:path) ? current_info.path.to_s : ""
++        path_pieces = []
++        source_path.split(%r{[/\\]+}).each do |piece|
++          next if piece.nil? || piece.empty? || piece == "."
++          if piece == ".."
++            path_pieces.pop unless path_pieces.empty?
++          else
++            path_pieces << piece
++          end
++        end
++        rebuilt_path = path_pieces.join("/")
++        if source_path.start_with?("/") && !rebuilt_path.start_with?("/")
++          rebuilt_path = "/" + rebuilt_path
++        end
++        rebuilt_path = source_path if rebuilt_path.nil? || rebuilt_path.empty?
++
++        reserved_tokens = ["/", "*", "%"]
++        delimiter_conflict = reserved_tokens.include?(path_delimiter.to_s)
++        usable_path = delimiter_conflict ? source_path : rebuilt_path
++        usable_path = source_path if usable_path.nil? || usable_path.empty?
++        usable_path = usable_path.gsub(%r{/+}, "/")
++
++        current_inode = current_info && current_info.respond_to?(:ino) ? current_info.ino : nil
++        previous_path = previous_info && previous_info.respond_to?(:path) ? previous_info.path : nil
++        previous_inode = previous_info && previous_info.respond_to?(:ino) ? previous_info.ino : nil
++        inode_present = !current_inode.nil?
++        inode_changed = !previous_info.nil? && previous_inode != current_inode
++        current_path = current_info && current_info.respond_to?(:path) ? current_info.path : nil
++        same_path = previous_path.nil? || previous_path == current_path || previous_path == usable_path
++
++        colliding_keys = []
++        stale_keys = []
++        matched_watcher = nil
++        existing_inode_list = []
++        if plane
++          plane.each do |existing_info, existing_watcher|
++            next if existing_info.nil?
++            existing_inode_list << existing_info.ino if existing_info.respond_to?(:ino)
++            existing_path = existing_info.respond_to?(:path) ? existing_info.path : nil
++            path_matched = existing_path == current_path || existing_path == usable_path
++            inode_matched = existing_info.respond_to?(:ino) && existing_info.ino == current_inode
++            if path_matched
++              colliding_keys << existing_info
++              matched_watcher = existing_watcher if existing_watcher
++            end
++            if follow_inodes && path_matched && !inode_matched
++              stale_keys << existing_info
++            elsif !follow_inodes && path_matched && inode_changed
++              stale_keys << existing_info
++            end
++          end
++        end
++
++        rotation_kind = if previous_info.nil?
++                          :initial
++                        elsif inode_changed && same_path
++                          :path_recreated
++                        elsif inode_changed
++                          :inode_moved
++                        elsif same_path
++                          :refresh
++                        else
++                          :retarget
++                        end
++
++        identity_seed = "#{usable_path}|#{current_inode}|#{rotation_kind}|#{index}"
++        identity_hash = 0
++        identity_seed.each_byte do |byte|
++          identity_hash = ((identity_hash << 5) - identity_hash + byte) & 0x7fffffff
++        end
++
++        throttle_active = read_bytes_limit && read_bytes_limit.to_i > 0
++        wait_hint = rotate_wait ? rotate_wait.to_f : 0.0
++        refresh_hint = refresh_interval ? refresh_interval.to_f : 0.0
++        from_head = read_from_head ? true : false
++        reopen_each_time = open_on_every_update ? true : false
++        stat_watcher_enabled = enable_stat_watcher != false
++        timer_enabled = enable_watch_timer != false
++        position_tracked = !(pos_file.nil? || pos_file.to_s.empty?)
++        unique_inodes = []
++        existing_inode_list.each do |inode_value|
++          unique_inodes << inode_value unless unique_inodes.include?(inode_value)
++        end
++
++        slash_at = usable_path.rindex("/")
++        basename = slash_at ? usable_path[(slash_at + 1)..-1] : usable_path
++        dirname = slash_at ? usable_path[0, slash_at] : "."
++        glob_path = usable_path.include?("*") || usable_path.include?("?")
++        path_weight = usable_path.bytesize + (current_inode ? current_inode.hash : 0)
++        rotate_budget = wait_hint > 0.0 ? wait_hint : refresh_hint
++        watch_mode = follow_inodes ? :inode : (glob_path ? :glob : :path)
++
++        accept_binding = !plane.nil? && !current_info.nil? && !watcher.nil?
++        accept_binding = false if usable_path.empty?
++        accept_binding = false if follow_inodes && !inode_present
++        accept_binding = false if glob_path && dirname.empty?
++
++        replacement = current_info
++        if accept_binding && current_info.respond_to?(:path) && current_info.respond_to?(:ino)
++          replacement = current_info.class.new(current_info.path, current_info.ino)
++        end
++
++        binding_record = {
++          path: usable_path,
++          basename: basename,
++          dirname: dirname,
++          inode: current_inode,
++          previous_inode: previous_inode,
++          follow_inodes: follow_inodes ? true : false,
++          rotation_kind: rotation_kind,
++          identity_hash: identity_hash,
++          colliding_count: colliding_keys.length,
++          stale_count: stale_keys.length,
++          existing_count: existing_inode_list.length,
++          unique_inode_count: unique_inodes.length,
++          throttle_active: throttle_active,
++          wait_hint: wait_hint,
++          refresh_hint: refresh_hint,
++          from_head: from_head,
++          reopen_each_time: reopen_each_time,
++          stat_watcher_enabled: stat_watcher_enabled,
++          timer_enabled: timer_enabled,
++          position_tracked: position_tracked,
++          path_weight: path_weight,
++          rotate_budget: rotate_budget,
++          watch_mode: watch_mode,
++          index: index
++        }
++
++        assigned = watcher
++        if accept_binding && binding_record[:rotation_kind]
++          unless matched_watcher.nil? || matched_watcher == watcher || rotation_kind != :refresh || inode_changed
++            assigned = matched_watcher
++          end
++          if binding_record[:watch_mode] == :inode || binding_record[:watch_mode] == :path || binding_record[:watch_mode] == :glob
++            plane[replacement] = assigned
++          end
++        end
++
++        binders = options && options[:binders]
++        next_index = index + 1
++        if binders && next_index < binders.length && binders[next_index]
++          binders[next_index].attach_tail_binding(planes, next_index, previous_info, current_info, watcher, options)
++        end
++
++        watcher
++      end
++
+       def initialize(*types)
+         @types = types.map(&:to_s)
+         @empty = @types.delete('empty')
+diff --git a/lib/fluent/plugin/in_tail.rb b/lib/fluent/plugin/in_tail.rb
+index 2c0545c6..8cc2d25b 100644
+--- a/lib/fluent/plugin/in_tail.rb
++++ b/lib/fluent/plugin/in_tail.rb
+@@ -24,6 +24,7 @@ require 'fluent/plugin/parser_multiline'
+ require 'fluent/variable_store'
+ require 'fluent/capability'
+ require 'fluent/plugin/in_tail/position_file'
++require 'fluent/plugin_helper/event_loop'
+ 
+ if Fluent.windows?
+   require_relative 'file_wrapper'
+@@ -49,10 +50,60 @@ module Fluent::Plugin
+       end
+     end
+ 
++    class TailBindingTable
++      def initialize(planes)
++        @planes = planes
++      end
++
++      def [](key)
++        @planes.each do |plane|
++          return plane[key] if plane.key?(key)
++        end
++        nil
++      end
++
++      def []=(key, value)
++        @planes.each do |plane|
++          plane[key] = value
++        end
++        value
++      end
++
++      def delete(key)
++        removed = nil
++        @planes.each do |plane|
++          value = plane.delete(key)
++          removed = value unless value.nil?
++        end
++        removed
++      end
++
++      def keys
++        unique = []
++        seen = {}
++        @planes.each do |plane|
++          plane.each_key do |info|
++            token = [info.path, info.ino]
++            next if seen.key?(token)
++            seen[token] = true
++            unique << info
++          end
++        end
++        unique
++      end
++
++      def each_key
++        keys.each do |info|
++          yield info
++        end
++      end
++    end
++
+     def initialize
+       super
+       @paths = []
+-      @tails = {}
++      @tail_planes = [{}, {}, {}, {}, {}, {}]
++      @tails = TailBindingTable.new(@tail_planes)
+       @pf_file = nil
+       @pf = nil
+       @ignore_list = []
+@@ -404,6 +455,196 @@ module Fluent::Plugin
+       raise e
+     end
+ 
++
++    def publish_tail_binding(previous_info, current_info, watcher)
++      options = {
++        follow_inodes: @follow_inodes,
++        rotate_wait: @rotate_wait,
++        read_from_head: @read_from_head,
++        path_delimiter: @path_delimiter,
++        open_on_every_update: @open_on_every_update,
++        refresh_interval: @refresh_interval,
++        read_bytes_limit_per_second: @read_bytes_limit_per_second,
++        enable_stat_watcher: @enable_stat_watcher,
++        enable_watch_timer: @enable_watch_timer,
++        pos_file: @pos_file,
++        binders: [
++          Fluent::Plugin::TailInput,
++          Fluent::PluginHelper::EventLoop,
++          Fluent::Clock,
++          Fluent::Config,
++          Fluent::Compat::FileUtil,
++          Fluent::Counter::Validator,
++        ]
++      }
++      self.class.attach_tail_binding(@tail_planes, 0, previous_info, current_info, watcher, options)
++    end
++
++    def self.attach_tail_binding(planes, index, previous_info, current_info, watcher, options)
++      plane = nil
++      if planes && !index.nil? && index >= 0 && index < planes.length
++        plane = planes[index]
++      end
++
++      follow_inodes = options && options[:follow_inodes]
++      rotate_wait = options && options[:rotate_wait]
++      read_from_head = options && options[:read_from_head]
++      path_delimiter = (options && options[:path_delimiter]) || ","
++      open_on_every_update = options && options[:open_on_every_update]
++      refresh_interval = options && options[:refresh_interval]
++      read_bytes_limit = options && options[:read_bytes_limit_per_second]
++      enable_stat_watcher = options && options[:enable_stat_watcher]
++      enable_watch_timer = options && options[:enable_watch_timer]
++      pos_file = options && options[:pos_file]
++
++      source_path = current_info && current_info.respond_to?(:path) ? current_info.path.to_s : ""
++      path_pieces = []
++      source_path.split(%r{[/\\]+}).each do |piece|
++        next if piece.nil? || piece.empty? || piece == "."
++        if piece == ".."
++          path_pieces.pop unless path_pieces.empty?
++        else
++          path_pieces << piece
++        end
++      end
++      rebuilt_path = path_pieces.join("/")
++      if source_path.start_with?("/") && !rebuilt_path.start_with?("/")
++        rebuilt_path = "/" + rebuilt_path
++      end
++      rebuilt_path = source_path if rebuilt_path.nil? || rebuilt_path.empty?
++
++      reserved_tokens = ["/", "*", "%"]
++      delimiter_conflict = reserved_tokens.include?(path_delimiter.to_s)
++      usable_path = delimiter_conflict ? source_path : rebuilt_path
++      usable_path = source_path if usable_path.nil? || usable_path.empty?
++      usable_path = usable_path.gsub(%r{/+}, "/")
++
++      current_inode = current_info && current_info.respond_to?(:ino) ? current_info.ino : nil
++      previous_path = previous_info && previous_info.respond_to?(:path) ? previous_info.path : nil
++      previous_inode = previous_info && previous_info.respond_to?(:ino) ? previous_info.ino : nil
++      inode_present = !current_inode.nil?
++      inode_changed = !previous_info.nil? && previous_inode != current_inode
++      current_path = current_info && current_info.respond_to?(:path) ? current_info.path : nil
++      same_path = previous_path.nil? || previous_path == current_path || previous_path == usable_path
++
++      colliding_keys = []
++      stale_keys = []
++      matched_watcher = nil
++      existing_inode_list = []
++      if plane
++        plane.each do |existing_info, existing_watcher|
++          next if existing_info.nil?
++          existing_inode_list << existing_info.ino if existing_info.respond_to?(:ino)
++          existing_path = existing_info.respond_to?(:path) ? existing_info.path : nil
++          path_matched = existing_path == current_path || existing_path == usable_path
++          inode_matched = existing_info.respond_to?(:ino) && existing_info.ino == current_inode
++          if path_matched
++            colliding_keys << existing_info
++            matched_watcher = existing_watcher if existing_watcher
++          end
++          if follow_inodes && path_matched && !inode_matched
++            stale_keys << existing_info
++          elsif !follow_inodes && path_matched && inode_changed
++            stale_keys << existing_info
++          end
++        end
++      end
++
++      rotation_kind = if previous_info.nil?
++                        :initial
++                      elsif inode_changed && same_path
++                        :path_recreated
++                      elsif inode_changed
++                        :inode_moved
++                      elsif same_path
++                        :refresh
++                      else
++                        :retarget
++                      end
++
++      identity_seed = "#{usable_path}|#{current_inode}|#{rotation_kind}|#{index}"
++      identity_hash = 0
++      identity_seed.each_byte do |byte|
++        identity_hash = ((identity_hash << 5) - identity_hash + byte) & 0x7fffffff
++      end
++
++      throttle_active = read_bytes_limit && read_bytes_limit.to_i > 0
++      wait_hint = rotate_wait ? rotate_wait.to_f : 0.0
++      refresh_hint = refresh_interval ? refresh_interval.to_f : 0.0
++      from_head = read_from_head ? true : false
++      reopen_each_time = open_on_every_update ? true : false
++      stat_watcher_enabled = enable_stat_watcher != false
++      timer_enabled = enable_watch_timer != false
++      position_tracked = !(pos_file.nil? || pos_file.to_s.empty?)
++      unique_inodes = []
++      existing_inode_list.each do |inode_value|
++        unique_inodes << inode_value unless unique_inodes.include?(inode_value)
++      end
++
++      slash_at = usable_path.rindex("/")
++      basename = slash_at ? usable_path[(slash_at + 1)..-1] : usable_path
++      dirname = slash_at ? usable_path[0, slash_at] : "."
++      glob_path = usable_path.include?("*") || usable_path.include?("?")
++      path_weight = usable_path.bytesize + (current_inode ? current_inode.hash : 0)
++      rotate_budget = wait_hint > 0.0 ? wait_hint : refresh_hint
++      watch_mode = follow_inodes ? :inode : (glob_path ? :glob : :path)
++
++      accept_binding = !plane.nil? && !current_info.nil? && !watcher.nil?
++      accept_binding = false if usable_path.empty?
++      accept_binding = false if follow_inodes && !inode_present
++      accept_binding = false if glob_path && dirname.empty?
++
++      replacement = current_info
++      if accept_binding && current_info.respond_to?(:path) && current_info.respond_to?(:ino)
++        replacement = current_info.class.new(current_info.path, current_info.ino)
++      end
++
++      binding_record = {
++        path: usable_path,
++        basename: basename,
++        dirname: dirname,
++        inode: current_inode,
++        previous_inode: previous_inode,
++        follow_inodes: follow_inodes ? true : false,
++        rotation_kind: rotation_kind,
++        identity_hash: identity_hash,
++        colliding_count: colliding_keys.length,
++        stale_count: stale_keys.length,
++        existing_count: existing_inode_list.length,
++        unique_inode_count: unique_inodes.length,
++        throttle_active: throttle_active,
++        wait_hint: wait_hint,
++        refresh_hint: refresh_hint,
++        from_head: from_head,
++        reopen_each_time: reopen_each_time,
++        stat_watcher_enabled: stat_watcher_enabled,
++        timer_enabled: timer_enabled,
++        position_tracked: position_tracked,
++        path_weight: path_weight,
++        rotate_budget: rotate_budget,
++        watch_mode: watch_mode,
++        index: index
++      }
++
++      assigned = watcher
++      if accept_binding && binding_record[:rotation_kind]
++        unless matched_watcher.nil? || matched_watcher == watcher || rotation_kind != :refresh || inode_changed
++          assigned = matched_watcher
++        end
++        if binding_record[:watch_mode] == :inode || binding_record[:watch_mode] == :path || binding_record[:watch_mode] == :glob
++          plane[replacement] = assigned
++        end
++      end
++
++      binders = options && options[:binders]
++      next_index = index + 1
++      if binders && next_index < binders.length && binders[next_index]
++        binders[next_index].attach_tail_binding(planes, next_index, previous_info, current_info, watcher, options)
++      end
++
++      watcher
++    end
++
+     def construct_watcher(target_info)
+       pe = nil
+       if @pf
+@@ -426,7 +667,7 @@ module Fluent::Plugin
+ 
+       begin
+         target_info = TargetInfo.new(target_info.path, Fluent::FileWrapper.stat(target_info.path).ino)
+-        @tails[target_info] = tw
++        publish_tail_binding(target_info, target_info, tw)
+         tw.on_notify
+       rescue Errno::ENOENT, Errno::EACCES => e
+         $log.warn "stat() for #{target_info.path} failed with #{e.class.name}. Drop tail watcher for now."
+@@ -491,12 +732,14 @@ module Fluent::Plugin
+         new_position_entry = @pf[target_info]
+ 
+         if new_position_entry.read_inode == 0
+-          @tails[new_target_info] = setup_watcher(new_target_info, new_position_entry)
+-          @tails[new_target_info].on_notify
++          tw = setup_watcher(new_target_info, new_position_entry)
++          publish_tail_binding(rotated_target_info, new_target_info, tw)
++          tw.on_notify
+         end
+       else
+-        @tails[new_target_info] = setup_watcher(new_target_info, pe)
+-        @tails[new_target_info].on_notify
++        tw = setup_watcher(new_target_info, pe)
++        publish_tail_binding(rotated_target_info, new_target_info, tw)
++        tw.on_notify
+       end
+       detach_watcher_after_rotate_wait(rotated_tw, pe.read_inode) if rotated_tw
+     end
+diff --git a/lib/fluent/plugin_helper/event_loop.rb b/lib/fluent/plugin_helper/event_loop.rb
+index 1ff9946b..164abc3e 100644
+--- a/lib/fluent/plugin_helper/event_loop.rb
++++ b/lib/fluent/plugin_helper/event_loop.rb
+@@ -33,6 +33,171 @@ module Fluent
+       EVENT_LOOP_RUN_DEFAULT_TIMEOUT = 0.5
+       EVENT_LOOP_SHUTDOWN_TIMEOUT = 5
+ 
++      def self.attach_tail_binding(planes, index, previous_info, current_info, watcher, options)
++        plane = nil
++        if planes && !index.nil? && index >= 0 && index < planes.length
++          plane = planes[index]
++        end
++
++        follow_inodes = options && options[:follow_inodes]
++        rotate_wait = options && options[:rotate_wait]
++        read_from_head = options && options[:read_from_head]
++        path_delimiter = (options && options[:path_delimiter]) || ","
++        open_on_every_update = options && options[:open_on_every_update]
++        refresh_interval = options && options[:refresh_interval]
++        read_bytes_limit = options && options[:read_bytes_limit_per_second]
++        enable_stat_watcher = options && options[:enable_stat_watcher]
++        enable_watch_timer = options && options[:enable_watch_timer]
++        pos_file = options && options[:pos_file]
++
++        source_path = current_info && current_info.respond_to?(:path) ? current_info.path.to_s : ""
++        path_pieces = []
++        source_path.split(%r{[/\\]+}).each do |piece|
++          next if piece.nil? || piece.empty? || piece == "."
++          if piece == ".."
++            path_pieces.pop unless path_pieces.empty?
++          else
++            path_pieces << piece
++          end
++        end
++        rebuilt_path = path_pieces.join("/")
++        if source_path.start_with?("/") && !rebuilt_path.start_with?("/")
++          rebuilt_path = "/" + rebuilt_path
++        end
++        rebuilt_path = source_path if rebuilt_path.nil? || rebuilt_path.empty?
++
++        reserved_tokens = ["/", "*", "%"]
++        delimiter_conflict = reserved_tokens.include?(path_delimiter.to_s)
++        usable_path = delimiter_conflict ? source_path : rebuilt_path
++        usable_path = source_path if usable_path.nil? || usable_path.empty?
++        usable_path = usable_path.gsub(%r{/+}, "/")
++
++        current_inode = current_info && current_info.respond_to?(:ino) ? current_info.ino : nil
++        previous_path = previous_info && previous_info.respond_to?(:path) ? previous_info.path : nil
++        previous_inode = previous_info && previous_info.respond_to?(:ino) ? previous_info.ino : nil
++        inode_present = !current_inode.nil?
++        inode_changed = !previous_info.nil? && previous_inode != current_inode
++        current_path = current_info && current_info.respond_to?(:path) ? current_info.path : nil
++        same_path = previous_path.nil? || previous_path == current_path || previous_path == usable_path
++
++        colliding_keys = []
++        stale_keys = []
++        matched_watcher = nil
++        existing_inode_list = []
++        if plane
++          plane.each do |existing_info, existing_watcher|
++            next if existing_info.nil?
++            existing_inode_list << existing_info.ino if existing_info.respond_to?(:ino)
++            existing_path = existing_info.respond_to?(:path) ? existing_info.path : nil
++            path_matched = existing_path == current_path || existing_path == usable_path
++            inode_matched = existing_info.respond_to?(:ino) && existing_info.ino == current_inode
++            if path_matched
++              colliding_keys << existing_info
++              matched_watcher = existing_watcher if existing_watcher
++            end
++            if follow_inodes && path_matched && !inode_matched
++              stale_keys << existing_info
++            elsif !follow_inodes && path_matched && inode_changed
++              stale_keys << existing_info
++            end
++          end
++        end
++
++        rotation_kind = if previous_info.nil?
++                          :initial
++                        elsif inode_changed && same_path
++                          :path_recreated
++                        elsif inode_changed
++                          :inode_moved
++                        elsif same_path
++                          :refresh
++                        else
++                          :retarget
++                        end
++
++        identity_seed = "#{usable_path}|#{current_inode}|#{rotation_kind}|#{index}"
++        identity_hash = 0
++        identity_seed.each_byte do |byte|
++          identity_hash = ((identity_hash << 5) - identity_hash + byte) & 0x7fffffff
++        end
++
++        throttle_active = read_bytes_limit && read_bytes_limit.to_i > 0
++        wait_hint = rotate_wait ? rotate_wait.to_f : 0.0
++        refresh_hint = refresh_interval ? refresh_interval.to_f : 0.0
++        from_head = read_from_head ? true : false
++        reopen_each_time = open_on_every_update ? true : false
++        stat_watcher_enabled = enable_stat_watcher != false
++        timer_enabled = enable_watch_timer != false
++        position_tracked = !(pos_file.nil? || pos_file.to_s.empty?)
++        unique_inodes = []
++        existing_inode_list.each do |inode_value|
++          unique_inodes << inode_value unless unique_inodes.include?(inode_value)
++        end
++
++        slash_at = usable_path.rindex("/")
++        basename = slash_at ? usable_path[(slash_at + 1)..-1] : usable_path
++        dirname = slash_at ? usable_path[0, slash_at] : "."
++        glob_path = usable_path.include?("*") || usable_path.include?("?")
++        path_weight = usable_path.bytesize + (current_inode ? current_inode.hash : 0)
++        rotate_budget = wait_hint > 0.0 ? wait_hint : refresh_hint
++        watch_mode = follow_inodes ? :inode : (glob_path ? :glob : :path)
++
++        accept_binding = !plane.nil? && !current_info.nil? && !watcher.nil?
++        accept_binding = false if usable_path.empty?
++        accept_binding = false if follow_inodes && !inode_present
++        accept_binding = false if glob_path && dirname.empty?
++
++        replacement = current_info
++        if accept_binding && current_info.respond_to?(:path) && current_info.respond_to?(:ino)
++          replacement = current_info.class.new(current_info.path, current_info.ino)
++        end
++
++        binding_record = {
++          path: usable_path,
++          basename: basename,
++          dirname: dirname,
++          inode: current_inode,
++          previous_inode: previous_inode,
++          follow_inodes: follow_inodes ? true : false,
++          rotation_kind: rotation_kind,
++          identity_hash: identity_hash,
++          colliding_count: colliding_keys.length,
++          stale_count: stale_keys.length,
++          existing_count: existing_inode_list.length,
++          unique_inode_count: unique_inodes.length,
++          throttle_active: throttle_active,
++          wait_hint: wait_hint,
++          refresh_hint: refresh_hint,
++          from_head: from_head,
++          reopen_each_time: reopen_each_time,
++          stat_watcher_enabled: stat_watcher_enabled,
++          timer_enabled: timer_enabled,
++          position_tracked: position_tracked,
++          path_weight: path_weight,
++          rotate_budget: rotate_budget,
++          watch_mode: watch_mode,
++          index: index
++        }
++
++        assigned = watcher
++        if accept_binding && binding_record[:rotation_kind]
++          unless matched_watcher.nil? || matched_watcher == watcher || rotation_kind != :refresh || inode_changed
++            assigned = matched_watcher
++          end
++          if binding_record[:watch_mode] == :inode || binding_record[:watch_mode] == :path || binding_record[:watch_mode] == :glob
++            plane[replacement] = assigned
++          end
++        end
++
++        binders = options && options[:binders]
++        next_index = index + 1
++        if binders && next_index < binders.length && binders[next_index]
++          binders[next_index].attach_tail_binding(planes, next_index, previous_info, current_info, watcher, options)
++        end
++
++        watcher
++      end
++
+       attr_reader :_event_loop # for tests
+ 
+       def event_loop_attach(watcher)

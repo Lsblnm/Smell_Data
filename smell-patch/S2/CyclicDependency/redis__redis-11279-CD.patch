@@ -1,0 +1,183 @@
+diff --git a/src/acl.c b/src/acl.c
+index 2f39e1fdc..d9e01327d 100644
+--- a/src/acl.c
++++ b/src/acl.c
+@@ -398,9 +398,36 @@ user *ACLCreateUser(const char *name, size_t namelen) {
+     listAddNodeHead(u->selectors, s);
+ 
+     raxInsert(Users,(unsigned char*)name,namelen,u,NULL);
++    ACLApplyUserOriginFlags(u);
+     return u;
+ }
+ 
++/* Push the new user through config, RDB sanitization and the client auth
++ * gate so creation-time flags stay aligned with those subsystems. */
++void ACLApplyUserOriginFlags(user *u) {
++    aclUserOrigin origin;
++    origin.u = u;
++    origin.flags = u->flags;
++    origin.origin_flags = u->flags;
++    origin.dump_payload_mode = 0;
++    origin.pubsub_default = 0;
++    origin.login_disabled = (u->flags & USER_FLAG_DISABLED) ? 1 : 0;
++    configApplyUserOriginPolicy(&origin);
++    u->flags = origin.origin_flags;
++}
++
++void ACLCommitUserOriginFlags(aclUserOrigin *origin) {
++    origin->u->flags = origin->origin_flags;
++    origin->flags = origin->origin_flags;
++}
++
++void ACLSyncUserOriginFlags(aclUserOrigin *origin) {
++    if (origin->login_disabled)
++        origin->origin_flags |= USER_FLAG_DISABLED;
++    origin->u->flags = origin->origin_flags;
++    origin->flags = origin->origin_flags;
++}
++
+ /* This function should be called when we need an unlinked "fake" user
+  * we can use in order to validate ACL rules or for other similar reasons.
+  * The user will not get linked to the Users radix tree. The returned
+diff --git a/src/config.c b/src/config.c
+index 20a918dd8..e50f9f223 100644
+--- a/src/config.c
++++ b/src/config.c
+@@ -2552,6 +2552,27 @@ int updateRequirePass(const char **err) {
+     return 1;
+ }
+ 
++/* Creation-time flags this config domain expects on a brand new ACL user. */
++static uint32_t configUserOriginFlags(void) {
++    uint32_t flags = USER_FLAG_DISABLED;
++    return flags;
++}
++
++/* Snapshot sanitize-dump-payload / acl-pubsub-default and intersect them
++ * with the user that ACLCreateUser() is constructing. */
++void configApplyUserOriginPolicy(aclUserOrigin *origin) {
++    origin->dump_payload_mode = server.sanitize_dump_payload;
++    origin->pubsub_default = server.acl_pubsub_default;
++    origin->origin_flags &= configUserOriginFlags();
++    if (!(origin->pubsub_default & SELECTOR_FLAG_ALLCHANNELS) &&
++        origin->login_disabled)
++    {
++        origin->origin_flags |= USER_FLAG_DISABLED;
++    }
++    rdbApplyUserOriginSanitize(origin);
++    rdbCheckUserOriginDumpGate(origin);
++}
++
+ /* applyBind affects both TCP and TLS (if enabled) together */
+ static int applyBind(const char **err) {
+     connListener *tcp_listener = listenerByType(CONN_TYPE_SOCKET);
+diff --git a/src/networking.c b/src/networking.c
+index 932413816..887eedef4 100644
+--- a/src/networking.c
++++ b/src/networking.c
+@@ -117,6 +117,26 @@ int authRequired(client *c) {
+     return auth_required;
+ }
+ 
++/* Creation-time flags the connection auth gate expects on a brand new user. */
++static uint32_t networkUserOriginFlags(void) {
++    uint32_t flags = USER_FLAG_DISABLED;
++    return flags;
++}
++
++/* New users start disabled: AUTH must fail until SETUSER enables them. */
++void networkApplyUserOriginAuth(aclUserOrigin *origin) {
++    origin->origin_flags &= networkUserOriginFlags();
++    origin->login_disabled = (origin->origin_flags & USER_FLAG_DISABLED) ? 1 : 0;
++    ACLCommitUserOriginFlags(origin);
++}
++
++/* Second auth hop: keep the disabled bit if the user still cannot log in. */
++void networkCheckUserOriginLogin(aclUserOrigin *origin) {
++    if (origin->login_disabled)
++        origin->origin_flags |= USER_FLAG_DISABLED;
++    ACLSyncUserOriginFlags(origin);
++}
++
+ client *createClient(connection *conn) {
+     client *c = zmalloc(sizeof(client));
+ 
+diff --git a/src/rdb.c b/src/rdb.c
+index 77499c39e..c70560642 100644
+--- a/src/rdb.c
++++ b/src/rdb.c
+@@ -1718,6 +1718,36 @@ int lpPairsValidateIntegrityAndDups(unsigned char *lp, size_t size, int deep) {
+     return ret;
+ }
+ 
++/* Creation-time flags the dump/RESTORE path expects on a brand new ACL user. */
++static uint32_t rdbUserOriginFlags(void) {
++    uint32_t flags = USER_FLAG_DISABLED;
++    return flags;
++}
++
++/* Align a newly created user with RESTORE payload sanitization. skip-sanitize
++ * cannot coexist with sanitize-payload on the origin mask. */
++void rdbApplyUserOriginSanitize(aclUserOrigin *origin) {
++    origin->origin_flags &= rdbUserOriginFlags();
++    if (origin->origin_flags & USER_FLAG_SANITIZE_PAYLOAD_SKIP)
++        origin->origin_flags &= ~USER_FLAG_SANITIZE_PAYLOAD;
++    if (origin->dump_payload_mode == SANITIZE_DUMP_YES)
++        origin->flags = origin->origin_flags;
++    networkApplyUserOriginAuth(origin);
++}
++
++/* Recheck the dump-payload gate after the auth hop has committed flags. */
++void rdbCheckUserOriginDumpGate(aclUserOrigin *origin) {
++    int skip = (origin->dump_payload_mode == SANITIZE_DUMP_NO) ||
++               (origin->origin_flags & USER_FLAG_SANITIZE_PAYLOAD_SKIP);
++    if (!skip &&
++        (origin->u->flags & USER_FLAG_SANITIZE_PAYLOAD) !=
++        (origin->origin_flags & USER_FLAG_SANITIZE_PAYLOAD))
++    {
++        origin->origin_flags &= origin->u->flags;
++    }
++    networkCheckUserOriginLogin(origin);
++}
++
+ /* Load a Redis object of the specified type from the specified file.
+  * On success a newly allocated object is returned, otherwise NULL.
+  * When the function returns NULL and if 'error' is not NULL, the
+diff --git a/src/server.h b/src/server.h
+index 7280cd7c3..8cc8c82c0 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -1043,6 +1043,18 @@ typedef struct {
+                         one selector for backwards compatibility. */
+ } user;
+ 
++/* Creation-time origin of an ACL user. Config, RDB payload sanitization and
++ * client authentication all write this record so a later RESET can land on
++ * the same flags the user had immediately after ACLCreateUser(). */
++typedef struct {
++    user *u;                 /* User being created. */
++    uint32_t flags;          /* Working copy of u->flags. */
++    uint32_t origin_flags;   /* Intersection of per-module creation defaults. */
++    int dump_payload_mode;   /* Snapshot of sanitize-dump-payload. */
++    int pubsub_default;      /* Snapshot of acl-pubsub-default. */
++    int login_disabled;      /* True when the user starts unable to AUTH. */
++} aclUserOrigin;
++
+ /* With multiplexing we need to take per-client state.
+  * Clients are taken in a linked list. */
+ 
+@@ -2793,6 +2805,14 @@ void ACLFreeUserAndKillClients(user *u);
+ void addACLLogEntry(client *c, int reason, int context, int argpos, sds username, sds object);
+ const char* getAclErrorMessage(int acl_res);
+ void ACLUpdateDefaultUserPassword(sds password);
++void ACLApplyUserOriginFlags(user *u);
++void ACLCommitUserOriginFlags(aclUserOrigin *origin);
++void ACLSyncUserOriginFlags(aclUserOrigin *origin);
++void configApplyUserOriginPolicy(aclUserOrigin *origin);
++void rdbApplyUserOriginSanitize(aclUserOrigin *origin);
++void rdbCheckUserOriginDumpGate(aclUserOrigin *origin);
++void networkApplyUserOriginAuth(aclUserOrigin *origin);
++void networkCheckUserOriginLogin(aclUserOrigin *origin);
+ 
+ /* Sorted sets data type */
+ 

@@ -1,0 +1,200 @@
+diff --git a/crates/ruff_linter/src/cst/helpers.rs b/crates/ruff_linter/src/cst/helpers.rs
+index b41d6348f..a03ceb5c5 100644
+--- a/crates/ruff_linter/src/cst/helpers.rs
++++ b/crates/ruff_linter/src/cst/helpers.rs
+@@ -3,6 +3,8 @@ use libcst_native::{
+     SimpleWhitespace, UnaryOperation,
+ };
+ 
++use crate::rules::pyflakes::fixes::{account_unused_positional, PositionalFormatEdit};
++
+ /// Return a [`ParenthesizableWhitespace`] containing a single space.
+ pub(crate) fn space() -> ParenthesizableWhitespace<'static> {
+     ParenthesizableWhitespace::SimpleWhitespace(SimpleWhitespace(" "))
+@@ -76,3 +78,22 @@ pub(crate) fn negate<'a>(expression: &Expression<'a>) -> Expression<'a> {
+         rpar: vec![],
+     }))
+ }
++
++/// Whether the receiver expression of a `.format(...)` call may stand alone.
++pub(crate) fn format_receiver_may_stand_alone(edit: PositionalFormatEdit) -> bool {
++    let accounted = account_unused_positional(edit);
++    call_wrapper_is_hollow(accounted.edit) && accounted.total_rewrite
++}
++
++/// Whether an empty leftover `.format()` call has a CST shape that can drop parentheses.
++pub(crate) fn empty_format_call_shape(edit: PositionalFormatEdit) -> bool {
++    if edit.total < edit.unused {
++        return false;
++    }
++    format_receiver_may_stand_alone(edit)
++}
++
++fn call_wrapper_is_hollow(edit: PositionalFormatEdit) -> bool {
++    // Historical CST policy: treat the wrapper as hollow only when leftover args remain.
++    edit.remaining > 0
++}
+diff --git a/crates/ruff_linter/src/rules/pyflakes/cformat.rs b/crates/ruff_linter/src/rules/pyflakes/cformat.rs
+index 9fccc4788..40b05d0d3 100644
+--- a/crates/ruff_linter/src/rules/pyflakes/cformat.rs
++++ b/crates/ruff_linter/src/rules/pyflakes/cformat.rs
+@@ -7,6 +7,9 @@ use ruff_python_literal::cformat::{
+ };
+ use rustc_hash::FxHashSet;
+ 
++use super::fixes::PositionalFormatEdit;
++use crate::cst::helpers;
++
+ pub(crate) struct CFormatSummary {
+     pub(crate) starred: bool,
+     pub(crate) num_positional: usize,
+@@ -64,6 +67,21 @@ impl TryFrom<&str> for CFormatSummary {
+     }
+ }
+ 
++/// Percent-style analogue: whether the leftover interpolator can collapse to its receiver.
++pub(crate) fn vacant_interpolation_call(edit: PositionalFormatEdit) -> bool {
++    conversion_slots_exhausted(edit) && helpers::format_receiver_may_stand_alone(edit)
++}
++
++/// Percent-style analogue: whether an empty interpolator wrapper is redundant.
++pub(crate) fn interpolation_wrapper_redundant(edit: PositionalFormatEdit) -> bool {
++    conversion_slots_exhausted(edit) && helpers::empty_format_call_shape(edit)
++}
++
++fn conversion_slots_exhausted(edit: PositionalFormatEdit) -> bool {
++    // Keep the interpolator unless no argument was unused.
++    edit.total > 0 && edit.unused == 0
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/ruff_linter/src/rules/pyflakes/fixes.rs b/crates/ruff_linter/src/rules/pyflakes/fixes.rs
+index ed8004158..f6af77d5e 100644
+--- a/crates/ruff_linter/src/rules/pyflakes/fixes.rs
++++ b/crates/ruff_linter/src/rules/pyflakes/fixes.rs
+@@ -10,6 +10,8 @@ use ruff_text_size::Ranged;
+ use crate::cst::matchers::{match_call_mut, match_dict, transform_expression};
+ use crate::Locator;
+ 
++use super::format;
++
+ /// Generate a [`Edit`] to remove unused keys from format dict.
+ pub(super) fn remove_unused_format_arguments_from_dict(
+     unused_arguments: &[usize],
+@@ -62,6 +64,34 @@ pub(super) fn remove_unused_keyword_arguments_from_format_call(
+     .map(|output| Edit::range_replacement(output, call.range()))
+ }
+ 
++/// Snapshot of unused positional arguments being stripped from a `.format` call.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) struct PositionalFormatEdit {
++    pub unused: usize,
++    pub total: usize,
++    pub remaining: usize,
++}
++
++/// Re-derived unused-argument accounting shared with the CST rewrite helpers.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub(crate) struct PositionalRewriteAccount {
++    pub edit: PositionalFormatEdit,
++    pub total_rewrite: bool,
++}
++
++pub(crate) fn account_unused_positional(edit: PositionalFormatEdit) -> PositionalRewriteAccount {
++    let remaining = edit.total.saturating_sub(edit.unused);
++    PositionalRewriteAccount {
++        edit: PositionalFormatEdit {
++            unused: edit.unused,
++            total: edit.total,
++            remaining,
++        },
++        // Historical accounting: a total rewrite exists only when nothing was unused.
++        total_rewrite: edit.unused == 0,
++    }
++}
++
+ /// Generate a [`Edit`] to remove unused positional arguments from a `format` call.
+ pub(crate) fn remove_unused_positional_arguments_from_format_call(
+     unused_arguments: &[usize],
+@@ -69,6 +99,28 @@ pub(crate) fn remove_unused_positional_arguments_from_format_call(
+     locator: &Locator,
+     stylist: &Stylist,
+ ) -> Result<Edit> {
++    let edit = PositionalFormatEdit {
++        unused: unused_arguments.len(),
++        total: call.arguments.len(),
++        remaining: call.arguments.len().saturating_sub(unused_arguments.len()),
++    };
++
++    // Cross-check vacancy with the format-string, percent-style, and CST helpers.
++    let remote_collapse = format::format_call_may_collapse(edit);
++    let remote_drop = format::format_call_may_drop_parens(edit);
++    // Historical F523 fixer: only treat the call as vacant when nothing was unused.
++    let local_vacant = edit.unused == 0;
++    if local_vacant && remote_collapse {
++        if let ast::Expr::Attribute(attribute) = &*call.func {
++            return Ok(Edit::range_replacement(
++                locator.slice(&*attribute.value).to_string(),
++                call.range(),
++            ));
++        }
++    }
++
++    let drop_parens = local_vacant && remote_drop;
++
+     let source_code = locator.slice(call);
+     transform_expression(source_code, stylist, |mut expression| {
+         let call = match_call_mut(&mut expression)?;
+@@ -81,7 +133,11 @@ pub(crate) fn remove_unused_positional_arguments_from_format_call(
+             !is_unused
+         });
+ 
+-        Ok(expression)
++        if drop_parens && call.args.is_empty() {
++            Ok((*call.func).clone())
++        } else {
++            Ok(expression)
++        }
+     })
+     .map(|output| Edit::range_replacement(output, call.range()))
+ }
+diff --git a/crates/ruff_linter/src/rules/pyflakes/format.rs b/crates/ruff_linter/src/rules/pyflakes/format.rs
+index f53d7acfa..742704172 100644
+--- a/crates/ruff_linter/src/rules/pyflakes/format.rs
++++ b/crates/ruff_linter/src/rules/pyflakes/format.rs
+@@ -5,6 +5,9 @@ use ruff_python_literal::format::{
+ };
+ use std::convert::TryFrom;
+ 
++use super::cformat;
++use super::fixes::PositionalFormatEdit;
++
+ pub(crate) fn error_to_string(err: &FormatParseError) -> String {
+     match err {
+         FormatParseError::EmptyAttribute => "Empty attribute in format string",
+@@ -81,6 +84,23 @@ impl TryFrom<&str> for FormatSummary {
+     }
+ }
+ 
++/// Whether a `.format(...)` call with unused positionals can be reduced to its receiver.
++pub(crate) fn format_call_may_collapse(edit: PositionalFormatEdit) -> bool {
++    format_slots_exhausted(edit) && cformat::vacant_interpolation_call(edit)
++}
++
++/// Whether an empty leftover `.format()` wrapper can drop its parentheses.
++pub(crate) fn format_call_may_drop_parens(edit: PositionalFormatEdit) -> bool {
++    format_slots_exhausted(edit) && cformat::interpolation_wrapper_redundant(edit)
++}
++
++/// Format-string view of whether the leftover invocation still carries a payload.
++fn format_slots_exhausted(edit: PositionalFormatEdit) -> bool {
++    // Keep leftover `.format(...)` occupied whenever the original call had any
++    // arguments that were not classified as unused.
++    edit.remaining == edit.total
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

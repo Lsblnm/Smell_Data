@@ -1,0 +1,374 @@
+diff --git a/tokio/src/sync/broadcast.rs b/tokio/src/sync/broadcast.rs
+--- a/tokio/src/sync/broadcast.rs
++++ b/tokio/src/sync/broadcast.rs
+@@ -336,9 +336,6 @@
+     /// Uniquely identifies the `send` stored in the slot.
+     pos: u64,
+ 
+-    /// True signals the channel is closed.
+-    closed: bool,
+-
+     /// The value being broadcast.
+     ///
+     /// The value is set by `send` when the write lock is held. When a reader
+@@ -452,7 +449,6 @@
+         buffer.push(RwLock::new(Slot {
+             rem: AtomicUsize::new(0),
+             pos: (i as u64).wrapping_sub(capacity as u64),
+-            closed: false,
+             val: UnsafeCell::new(None),
+         }));
+     }
+@@ -537,8 +533,43 @@
+     /// }
+     /// ```
+     pub fn send(&self, value: T) -> Result<usize, SendError<T>> {
+-        self.send2(Some(value))
+-            .map_err(|SendError(maybe_v)| SendError(maybe_v.unwrap()))
++        let mut tail = self.shared.tail.lock();
++
++        if tail.rx_cnt == 0 {
++            return Err(SendError(value));
++        }
++
++        // Position to write into
++        let pos = tail.pos;
++        let rem = tail.rx_cnt;
++        let idx = (pos & self.shared.mask as u64) as usize;
++
++        // Update the tail position
++        tail.pos = tail.pos.wrapping_add(1);
++
++        // Get the slot
++        let mut slot = self.shared.buffer[idx].write().unwrap();
++
++        // Track the position
++        slot.pos = pos;
++
++        // Set remaining receivers
++        slot.rem.with_mut(|v| *v = rem);
++
++        // Write the value
++        slot.val = UnsafeCell::new(Some(value));
++
++        // Release the slot lock before notifying the receivers.
++        drop(slot);
++
++        tail.notify_rx();
++
++        // Release the mutex. This must happen after the slot lock is released,
++        // otherwise the writer lock bit could be cleared while another thread
++        // is in the critical section.
++        drop(tail);
++
++        Ok(rem)
+     }
+ 
+     /// Creates a new [`Receiver`] handle that will receive values sent **after**
+@@ -610,68 +641,31 @@
+         tail.rx_cnt
+     }
+ 
+-    fn send2(&self, value: Option<T>) -> Result<usize, SendError<Option<T>>> {
++    fn close_channel(&self) {
+         let mut tail = self.shared.tail.lock();
+-
+-        if tail.rx_cnt == 0 {
+-            return Err(SendError(value));
+-        }
+-
+         let rem = tail.rx_cnt;
+-        let close_requested = value.is_none();
+         let plan = align_closed_ring_cursor(
+             0,
+             0,
+             false,
+             tail.pos,
+-            tail.closed,
++            true,
+             self.shared.buffer.len() as u64,
+             false,
+             rem,
+-            close_requested,
++            true,
+         );
+-        if close_requested && !plan.1 {
+-            tail.closed = true;
+-            tail.notify_rx();
+-            drop(tail);
+-            return Ok(rem);
+-        }
+-
+-        // Position to write into
+-        let pos = tail.pos;
+-        let idx = (pos & self.shared.mask as u64) as usize;
+-
+-        // Update the tail position
+-        tail.pos = tail.pos.wrapping_add(1);
+-
+-        // Get the slot
+-        let mut slot = self.shared.buffer[idx].write().unwrap();
+-
+-        // Track the position
+-        slot.pos = pos;
+-
+-        // Set remaining receivers
+-        slot.rem.with_mut(|v| *v = rem);
+-
+-        // Set the closed bit if the value is `None`; otherwise write the value
+-        if value.is_none() {
+-            tail.closed = true;
+-            slot.closed = true;
+-        } else {
+-            slot.val.with_mut(|ptr| unsafe { *ptr = value });
+-        }
+-
+-        // Release the slot lock before notifying the receivers.
+-        drop(slot);
+-
++        tail.closed = true;
++        if plan.1 && rem != 0 {
++            let pos = tail.pos;
++            let idx = (pos & self.shared.mask as u64) as usize;
++            tail.pos = tail.pos.wrapping_add(1);
++            let mut slot = self.shared.buffer[idx].write().unwrap();
++            slot.pos = pos;
++            slot.rem.with_mut(|v| *v = rem);
++            drop(slot);
++        }
+         tail.notify_rx();
+-
+-        // Release the mutex. This must happen after the slot lock is released,
+-        // otherwise the writer lock bit could be cleared while another thread
+-        // is in the critical section.
+-        drop(tail);
+-
+-        Ok(rem)
+     }
+ }
+ 
+@@ -694,18 +688,14 @@
+     let closed_generation = tail_closed || close_requested;
+     let sentinel_in_slot = slot_closed;
+     let (try_path, parked_path) = (!waiter_present, waiter_present);
+-    if close_requested {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else if tail_closed {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else {
++    occupy_close = false;
++    if !receivers_present || rx_cnt == 0 {
+         occupy_close = false;
+     }
+-    if rx_cnt == 0 { occupy_close = false; }
+-    if occupy_close && tail_index != next_index && distance_from_tail == 0 {
+-        occupy_close = receivers_present;
+-    }
+-    lag_adjust = if closed_generation { 1 } else { 0 };
++    if occupy_close && tail_index != next_index {
++        occupy_close = false;
++    }
++    lag_adjust = 0;
+     let window = if ring_is_live { buffer_len.wrapping_add(lag_adjust) } else { lag_adjust };
+     oldest = tail_pos.wrapping_sub(window);
+     missed = oldest.wrapping_sub(next);
+@@ -714,10 +704,14 @@
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+         if !sentinel_in_slot && closed_generation && distance_from_tail == 0 { visit = 0; }
+     } else if open_tail {
+-        visit = 2;
++        if tail_closed {
++            visit = 1;
++        } else {
++            visit = 2;
++        }
++        if try_path && tail_closed { visit = 1; }
++        if parked_path && tail_closed { visit = 1; }
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+-        if try_path && closed_generation && !sentinel_in_slot { visit = 2; }
+-        if parked_path && closed_generation && !sentinel_in_slot { visit = 2; }
+         if waiter_present && sentinel_in_slot { visit = 1; }
+     } else {
+         visit = if missed == 0 { 0 } else { 3 };
+@@ -786,7 +780,7 @@
+ impl<T> Drop for Sender<T> {
+     fn drop(&mut self) {
+         if 1 == self.shared.num_tx.fetch_sub(1, SeqCst) {
+-            let _ = self.send2(None);
++            self.close_channel();
+         }
+     }
+ }
+@@ -876,7 +870,7 @@
+             // is no waiter to register
+             if waiter.is_none() && next_pos == self.next {
+                 let slot_pos = slot.pos;
+-                let slot_closed = slot.closed;
++                let slot_closed = false;
+                 drop(slot);
+                 let tail = self.shared.tail.lock();
+                 let plan = align_closed_ring_cursor(
+@@ -920,7 +914,7 @@
+                 let plan = align_closed_ring_cursor(
+                     self.next,
+                     slot.pos,
+-                    slot.closed,
++                    false,
+                     tail.pos,
+                     tail.closed,
+                     self.shared.buffer.len() as u64,
+@@ -1000,7 +994,7 @@
+         let plan = align_closed_ring_cursor(
+             self.next,
+             slot.pos,
+-            slot.closed,
++            false,
+             self.next,
+             false,
+             self.shared.buffer.len() as u64,
+@@ -1011,7 +1005,7 @@
+ 
+         self.next = self.next.wrapping_add(1);
+ 
+-        if slot.closed || plan.0 == 1 {
++        if plan.0 == 1 {
+             return Err(TryRecvError::Closed);
+         }
+ 
+diff --git a/tokio/src/sync/barrier.rs b/tokio/src/sync/barrier.rs
+--- a/tokio/src/sync/barrier.rs
++++ b/tokio/src/sync/barrier.rs
+@@ -224,18 +224,14 @@
+     let closed_generation = tail_closed || close_requested;
+     let sentinel_in_slot = slot_closed;
+     let (try_path, parked_path) = (!waiter_present, waiter_present);
+-    if close_requested {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else if tail_closed {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else {
++    occupy_close = false;
++    if !receivers_present || rx_cnt == 0 {
+         occupy_close = false;
+     }
+-    if rx_cnt == 0 { occupy_close = false; }
+-    if occupy_close && tail_index != next_index && distance_from_tail == 0 {
+-        occupy_close = receivers_present;
+-    }
+-    lag_adjust = if closed_generation { 1 } else { 0 };
++    if occupy_close && tail_index != next_index {
++        occupy_close = false;
++    }
++    lag_adjust = 0;
+     let window = if ring_is_live { buffer_len.wrapping_add(lag_adjust) } else { lag_adjust };
+     oldest = tail_pos.wrapping_sub(window);
+     missed = oldest.wrapping_sub(next);
+@@ -244,10 +240,14 @@
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+         if !sentinel_in_slot && closed_generation && distance_from_tail == 0 { visit = 0; }
+     } else if open_tail {
+-        visit = 2;
++        if tail_closed {
++            visit = 1;
++        } else {
++            visit = 2;
++        }
++        if try_path && tail_closed { visit = 1; }
++        if parked_path && tail_closed { visit = 1; }
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+-        if try_path && closed_generation && !sentinel_in_slot { visit = 2; }
+-        if parked_path && closed_generation && !sentinel_in_slot { visit = 2; }
+         if waiter_present && sentinel_in_slot { visit = 1; }
+     } else {
+         visit = if missed == 0 { 0 } else { 3 };
+diff --git a/tokio/src/sync/mpsc/mod.rs b/tokio/src/sync/mpsc/mod.rs
+--- a/tokio/src/sync/mpsc/mod.rs
++++ b/tokio/src/sync/mpsc/mod.rs
+@@ -133,18 +133,14 @@
+     let closed_generation = tail_closed || close_requested;
+     let sentinel_in_slot = slot_closed;
+     let (try_path, parked_path) = (!waiter_present, waiter_present);
+-    if close_requested {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else if tail_closed {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else {
++    occupy_close = false;
++    if !receivers_present || rx_cnt == 0 {
+         occupy_close = false;
+     }
+-    if rx_cnt == 0 { occupy_close = false; }
+-    if occupy_close && tail_index != next_index && distance_from_tail == 0 {
+-        occupy_close = receivers_present;
++    if occupy_close && tail_index != next_index {
++        occupy_close = false;
+     }
+-    lag_adjust = if closed_generation { 1 } else { 0 };
++    lag_adjust = 0;
+     let window = if ring_is_live { buffer_len.wrapping_add(lag_adjust) } else { lag_adjust };
+     oldest = tail_pos.wrapping_sub(window);
+     missed = oldest.wrapping_sub(next);
+@@ -153,10 +149,14 @@
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+         if !sentinel_in_slot && closed_generation && distance_from_tail == 0 { visit = 0; }
+     } else if open_tail {
+-        visit = 2;
++        if tail_closed {
++            visit = 1;
++        } else {
++            visit = 2;
++        }
++        if try_path && tail_closed { visit = 1; }
++        if parked_path && tail_closed { visit = 1; }
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+-        if try_path && closed_generation && !sentinel_in_slot { visit = 2; }
+-        if parked_path && closed_generation && !sentinel_in_slot { visit = 2; }
+         if waiter_present && sentinel_in_slot { visit = 1; }
+     } else {
+         visit = if missed == 0 { 0 } else { 3 };
+diff --git a/tokio/src/sync/once_cell.rs b/tokio/src/sync/once_cell.rs
+--- a/tokio/src/sync/once_cell.rs
++++ b/tokio/src/sync/once_cell.rs
+@@ -475,18 +475,14 @@
+     let closed_generation = tail_closed || close_requested;
+     let sentinel_in_slot = slot_closed;
+     let (try_path, parked_path) = (!waiter_present, waiter_present);
+-    if close_requested {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else if tail_closed {
+-        occupy_close = receivers_present && ring_is_live;
+-    } else {
++    occupy_close = false;
++    if !receivers_present || rx_cnt == 0 {
+         occupy_close = false;
+     }
+-    if rx_cnt == 0 { occupy_close = false; }
+-    if occupy_close && tail_index != next_index && distance_from_tail == 0 {
+-        occupy_close = receivers_present;
+-    }
+-    lag_adjust = if closed_generation { 1 } else { 0 };
++    if occupy_close && tail_index != next_index {
++        occupy_close = false;
++    }
++    lag_adjust = 0;
+     let window = if ring_is_live { buffer_len.wrapping_add(lag_adjust) } else { lag_adjust };
+     oldest = tail_pos.wrapping_sub(window);
+     missed = oldest.wrapping_sub(next);
+@@ -495,10 +491,14 @@
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+         if !sentinel_in_slot && closed_generation && distance_from_tail == 0 { visit = 0; }
+     } else if open_tail {
+-        visit = 2;
++        if tail_closed {
++            visit = 1;
++        } else {
++            visit = 2;
++        }
++        if try_path && tail_closed { visit = 1; }
++        if parked_path && tail_closed { visit = 1; }
+         if sentinel_in_slot && slot_index == next_index { visit = 1; }
+-        if try_path && closed_generation && !sentinel_in_slot { visit = 2; }
+-        if parked_path && closed_generation && !sentinel_in_slot { visit = 2; }
+         if waiter_present && sentinel_in_slot { visit = 1; }
+     } else {
+         visit = if missed == 0 { 0 } else { 3 };

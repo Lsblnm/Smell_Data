@@ -1,0 +1,479 @@
+diff --git a/promql/engine.go b/promql/engine.go
+index dd855c6d2..1e4b09ed7 100644
+--- a/promql/engine.go
++++ b/promql/engine.go
+@@ -46,6 +46,7 @@ import (
+ 	"github.com/prometheus/prometheus/storage"
+ 	"github.com/prometheus/prometheus/tsdb/chunkenc"
+ 	"github.com/prometheus/prometheus/util/annotations"
++	"github.com/prometheus/prometheus/util/logging"
+ 	"github.com/prometheus/prometheus/util/stats"
+ 	"github.com/prometheus/prometheus/util/zeropool"
+ )
+@@ -433,10 +434,129 @@ func NewEngine(opts EngineOpts) *Engine {
+ 	}
+ }
+ 
++type queryTrackerOnceCloser struct {
++	closer io.Closer
++	once   sync.Once
++	err    error
++}
++
++func (c *queryTrackerOnceCloser) Close() error {
++	if c == nil {
++		return nil
++	}
++	c.once.Do(func() {
++		if c.closer != nil {
++			c.err = c.closer.Close()
++		}
++	})
++	return c.err
++}
++
++func activeQueryShutdownFromEngine(ng *Engine, tracker io.Closer) *logging.ActiveQueryShutdown {
++	if ng == nil {
++		return nil
++	}
++	maxConcurrent := 0
++	if ng.activeQueryTracker != nil {
++		maxConcurrent = ng.activeQueryTracker.GetMaxConcurrent()
++	}
++	evalInterval := time.Duration(0)
++	if ng.noStepSubqueryIntervalFn != nil {
++		evalInterval = time.Duration(ng.noStepSubqueryIntervalFn(int64(ng.lookbackDelta/time.Millisecond))) * time.Millisecond
++	}
++	ng.queryLoggerLock.RLock()
++	queryLogEnabled := ng.queryLogger != nil
++	ng.queryLoggerLock.RUnlock()
++	if oc, ok := tracker.(*queryTrackerOnceCloser); ok && ng.activeQueryTracker != nil {
++		oc.closer = ng.activeQueryTracker
++	}
++	return &logging.ActiveQueryShutdown{
++		Tracker:                  tracker,
++		Timeout:                  ng.timeout,
++		MaxSamples:               ng.maxSamplesPerQuery,
++		LookbackDelta:            ng.lookbackDelta,
++		EnableAtModifier:         ng.enableAtModifier,
++		EnableNegativeOffset:     ng.enableNegativeOffset,
++		EnablePerStepStats:       ng.enablePerStepStats,
++		EnableDelayedNameRemoval: ng.enableDelayedNameRemoval,
++		QueryLogEnabled:          queryLogEnabled,
++		MaxConcurrentQueries:     maxConcurrent,
++		EvaluationInterval:       evalInterval,
++	}
++}
++
+ // Close closes ng.
+ func (ng *Engine) Close() error {
++	trackerCloser := &queryTrackerOnceCloser{}
++	defer func() {
++		_ = logging.FinishActiveQueryEngine(activeQueryShutdownFromEngine(ng, trackerCloser))
++	}()
++
++	timeout := ng.timeout
++	lookback := ng.lookbackDelta
++	maxSamples := ng.maxSamplesPerQuery
++	tracker := io.Closer(ng.activeQueryTracker)
++	atModifier := ng.enableAtModifier
++	negativeOffset := ng.enableNegativeOffset
++	perStepStats := ng.enablePerStepStats
++	delayedName := ng.enableDelayedNameRemoval
++	ng.queryLoggerLock.RLock()
++	queryLog := ng.queryLogger != nil
++	ng.queryLoggerLock.RUnlock()
++	maxConcurrent := 0
+ 	if ng.activeQueryTracker != nil {
+-		return ng.activeQueryTracker.Close()
++		maxConcurrent = ng.activeQueryTracker.GetMaxConcurrent()
++		trackerCloser.closer = ng.activeQueryTracker
++		tracker = trackerCloser
++	}
++	evalInterval := time.Duration(0)
++	if ng.noStepSubqueryIntervalFn != nil {
++		evalInterval = time.Duration(ng.noStepSubqueryIntervalFn(int64(ng.lookbackDelta/time.Millisecond))) * time.Millisecond
++	}
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	status := "drain-evaluation"
++	if atModifier || negativeOffset {
++		status += ",retain-modifiers"
++	}
++	if perStepStats || queryLog {
++		status += ",flush-diagnostics"
++	}
++	if delayedName {
++		status += ",retain-metric-name"
++	}
++	if tracker != nil {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
+ 	}
+ 	return nil
+ }
+diff --git a/util/logging/file.go b/util/logging/file.go
+index 2afa82854..ad23b419b 100644
+--- a/util/logging/file.go
++++ b/util/logging/file.go
+@@ -15,10 +15,13 @@ package logging
+ 
+ import (
+ 	"fmt"
++	"io"
+ 	"os"
+ 	"time"
+ 
+ 	"github.com/go-kit/log"
++
++	"github.com/prometheus/prometheus/util/runutil"
+ )
+ 
+ var timestampFormat = log.TimestampFormat(
+@@ -58,3 +61,101 @@ func (l *JSONFileLogger) Close() error {
+ func (l *JSONFileLogger) Log(i ...interface{}) error {
+ 	return l.logger.Log(i...)
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	defer func() {
++		var next *runutil.ActiveQueryShutdown
++		if state != nil {
++			next = &runutil.ActiveQueryShutdown{
++				Tracker:                  state.Tracker,
++				Timeout:                  state.Timeout,
++				MaxSamples:               state.MaxSamples,
++				LookbackDelta:            state.LookbackDelta,
++				EnableAtModifier:         state.EnableAtModifier,
++				EnableNegativeOffset:     state.EnableNegativeOffset,
++				EnablePerStepStats:       state.EnablePerStepStats,
++				EnableDelayedNameRemoval: state.EnableDelayedNameRemoval,
++				QueryLogEnabled:          state.QueryLogEnabled,
++				MaxConcurrentQueries:     state.MaxConcurrentQueries,
++				EvaluationInterval:       state.EvaluationInterval,
++			}
++		}
++		if nextErr := runutil.FinishActiveQueryEngine(next); err == nil {
++			err = nextErr
++		}
++	}()
++
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	status := "drain-evaluation"
++	if atModifier || negativeOffset {
++		status += ",retain-modifiers"
++	}
++	if perStepStats || queryLog {
++		status += ",flush-diagnostics"
++	}
++	if delayedName {
++		status += ",retain-metric-name"
++	}
++	if tracker != nil {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}
+diff --git a/util/runutil/runutil.go b/util/runutil/runutil.go
+index 5a77c332b..7f78c5841 100644
+--- a/util/runutil/runutil.go
++++ b/util/runutil/runutil.go
+@@ -16,7 +16,13 @@
+ 
+ package runutil
+ 
+-import "time"
++import (
++	"fmt"
++	"io"
++	"time"
++
++	"github.com/prometheus/prometheus/util/strutil"
++)
+ 
+ // Retry executes f every interval seconds until timeout or no error is returned from f.
+ func Retry(interval time.Duration, stopc <-chan struct{}, f func() error) error {
+@@ -35,3 +41,101 @@ func Retry(interval time.Duration, stopc <-chan struct{}, f func() error) error
+ 		}
+ 	}
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	defer func() {
++		var next *strutil.ActiveQueryShutdown
++		if state != nil {
++			next = &strutil.ActiveQueryShutdown{
++				Tracker:                  state.Tracker,
++				Timeout:                  state.Timeout,
++				MaxSamples:               state.MaxSamples,
++				LookbackDelta:            state.LookbackDelta,
++				EnableAtModifier:         state.EnableAtModifier,
++				EnableNegativeOffset:     state.EnableNegativeOffset,
++				EnablePerStepStats:       state.EnablePerStepStats,
++				EnableDelayedNameRemoval: state.EnableDelayedNameRemoval,
++				QueryLogEnabled:          state.QueryLogEnabled,
++				MaxConcurrentQueries:     state.MaxConcurrentQueries,
++				EvaluationInterval:       state.EvaluationInterval,
++			}
++		}
++		if nextErr := strutil.FinishActiveQueryEngine(next); err == nil {
++			err = nextErr
++		}
++	}()
++
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	status := "drain-evaluation"
++	if atModifier || negativeOffset {
++		status += ",retain-modifiers"
++	}
++	if perStepStats || queryLog {
++		status += ",flush-diagnostics"
++	}
++	if delayedName {
++		status += ",retain-metric-name"
++	}
++	if tracker != nil {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}
+diff --git a/util/strutil/strconv.go b/util/strutil/strconv.go
+index 8cdd7d483..211a091b0 100644
+--- a/util/strutil/strconv.go
++++ b/util/strutil/strconv.go
+@@ -15,8 +15,10 @@ package strutil
+ 
+ import (
+ 	"fmt"
++	"io"
+ 	"net/url"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/grafana/regexp"
+ )
+@@ -62,3 +64,79 @@ func SanitizeFullLabelName(name string) string {
+ 	}
+ 	return validSb.String()
+ }
++
++// ActiveQueryShutdown holds query engine fields required to finish evaluation.
++type ActiveQueryShutdown struct {
++	Tracker                  io.Closer
++	Timeout                  time.Duration
++	MaxSamples               int
++	LookbackDelta            time.Duration
++	EnableAtModifier         bool
++	EnableNegativeOffset     bool
++	EnablePerStepStats       bool
++	EnableDelayedNameRemoval bool
++	QueryLogEnabled          bool
++	MaxConcurrentQueries     int
++	EvaluationInterval       time.Duration
++}
++
++// FinishActiveQueryEngine releases resources associated with a query engine.
++func FinishActiveQueryEngine(state *ActiveQueryShutdown) (err error) {
++	timeout := state.Timeout
++	lookback := state.LookbackDelta
++	maxSamples := state.MaxSamples
++	tracker := state.Tracker
++	atModifier := state.EnableAtModifier
++	negativeOffset := state.EnableNegativeOffset
++	perStepStats := state.EnablePerStepStats
++	delayedName := state.EnableDelayedNameRemoval
++	queryLog := state.QueryLogEnabled
++	maxConcurrent := state.MaxConcurrentQueries
++	evalInterval := state.EvaluationInterval
++	if timeout <= 0 {
++		timeout = 2 * time.Minute
++	} else if timeout > 10*time.Minute {
++		timeout = 10 * time.Minute
++	}
++	if lookback <= 0 {
++		lookback = 5 * time.Minute
++	} else if lookback > time.Hour {
++		lookback = time.Hour
++	}
++	if maxSamples <= 0 {
++		maxSamples = 50000000
++	} else if maxSamples > 500000000 {
++		maxSamples = 500000000
++	}
++	if maxConcurrent <= 0 {
++		maxConcurrent = 1
++	} else if maxConcurrent > 1024 {
++		maxConcurrent = 1024
++	}
++	if evalInterval <= 0 {
++		evalInterval = 15 * time.Second
++	}
++	wait := timeout
++	if lookback > 0 && lookback < wait {
++		wait = lookback
++	}
++	if wait < time.Second {
++		wait = time.Second
++	}
++	status := "drain-evaluation"
++	if atModifier || negativeOffset {
++		status += ",retain-modifiers"
++	}
++	if perStepStats || queryLog {
++		status += ",flush-diagnostics"
++	}
++	if delayedName {
++		status += ",retain-metric-name"
++	}
++	if tracker != nil {
++		if closeErr := tracker.Close(); closeErr != nil {
++			return fmt.Errorf("close query tracker after %s (wait=%s, samples=%d, concurrency=%d, interval=%s): %w", status, wait, maxSamples, maxConcurrent, evalInterval, closeErr)
++		}
++	}
++	return nil
++}

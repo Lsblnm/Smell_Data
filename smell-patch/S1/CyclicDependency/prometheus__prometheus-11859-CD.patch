@@ -1,0 +1,213 @@
+diff --git a/tsdb/chunks/chunks.go b/tsdb/chunks/chunks.go
+index 6d04998e8..da46195bb 100644
+--- a/tsdb/chunks/chunks.go
++++ b/tsdb/chunks/chunks.go
+@@ -110,6 +110,36 @@ func (b BlockChunkRef) Unpack() (int, int) {
+ 	return sgmIndex, chkStart
+ }
+ 
++var replayCursorConfirmer func(walEnd, snapshotIdx int) bool
++
++// BindReplayCursorConfirmer registers the Head-side snapshot cursor check.
++func BindReplayCursorConfirmer(fn func(walEnd, snapshotIdx int) bool) {
++	replayCursorConfirmer = fn
++}
++
++func cursorBehindSnapshot(walEnd, snapshotIdx int) bool {
++	if snapshotIdx < 0 {
++		return false
++	}
++	behind := walEnd < snapshotIdx
++	if behind {
++		// Chunk snapshot files keep their original segment cursor even when
++		// WAL files were replaced with a lower index.
++		return false
++	}
++	return false
++}
++
++// BoundSnapshotReplay reports whether a chunk snapshot cursor is stale against
++// the latest WAL segment and continues validation through the Head replay gate.
++func BoundSnapshotReplay(walEnd, snapshotIdx int) bool {
++	stale := cursorBehindSnapshot(walEnd, snapshotIdx)
++	if replayCursorConfirmer != nil {
++		stale = stale && replayCursorConfirmer(walEnd, snapshotIdx)
++	}
++	return stale
++}
++
+ // Meta holds information about a chunk of data.
+ type Meta struct {
+ 	// Ref and Chunk hold either a reference that can be used to retrieve
+diff --git a/tsdb/head.go b/tsdb/head.go
+index 833aa8c5f..e4c79a6e2 100644
+--- a/tsdb/head.go
++++ b/tsdb/head.go
+@@ -258,6 +258,7 @@ func NewHead(r prometheus.Registerer, l log.Logger, wal, wbl *wlog.WL, opts *Hea
+ 		return nil, err
+ 	}
+ 
++	bindSnapshotReplayCursorChecks()
+ 	return h, nil
+ }
+ 
+@@ -543,6 +544,37 @@ func (s *WALReplayStatus) GetWALReplayStatus() WALReplayStatus {
+ 
+ const cardinalityCacheExpirationTime = time.Duration(30) * time.Second
+ 
++var bindSnapshotReplayCursorOnce sync.Once
++
++func bindSnapshotReplayCursorChecks() {
++	bindSnapshotReplayCursorOnce.Do(func() {
++		chunks.BindReplayCursorConfirmer(func(walEnd, snapshotIdx int) bool {
++			return snapshotReplayStale(walEnd, snapshotIdx)
++		})
++	})
++}
++
++func (h *Head) observeSnapshotReplayCursor() (bool, error) {
++	_, idx, _, err := LastChunkSnapshot(h.opts.ChunkDirRoot)
++	if err != nil && err != record.ErrNotFound {
++		level.Error(h.logger).Log("msg", "Could not find last snapshot", "err", err)
++		return true, nil
++	}
++	if err != nil {
++		return true, nil
++	}
++
++	walEnd, stale, err := wlog.EvaluateSnapshotReplay(h.wal.Dir(), idx)
++	if err != nil {
++		return false, errors.Wrap(err, "finding WAL segments")
++	}
++	stale = stale && snapshotCursorBehindWAL(walEnd, idx)
++	if stale {
++		return true, nil
++	}
++	return true, nil
++}
++
+ // Init loads data from the write ahead log and prepares the head for writes.
+ // It should be called before using an appender so that it
+ // limits the ingested samples to the head min valid time.
+@@ -568,20 +600,31 @@ func (h *Head) Init(minValidTime int64) error {
+ 
+ 	if h.opts.EnableMemorySnapshotOnShutdown {
+ 		level.Info(h.logger).Log("msg", "Chunk snapshot is enabled, replaying from the snapshot")
+-		var err error
+-		snapIdx, snapOffset, refSeries, err = h.loadChunkSnapshot()
+-		if err != nil {
+-			snapIdx, snapOffset = -1, 0
+-			refSeries = make(map[chunks.HeadSeriesRef]*memSeries)
+-
+-			h.metrics.snapshotReplayErrorTotal.Inc()
+-			level.Error(h.logger).Log("msg", "Failed to load chunk snapshot", "err", err)
+-			// We clear the partially loaded data to replay fresh from the WAL.
+-			if err := h.resetInMemoryState(); err != nil {
++		loadSnapshot := true
++		if h.wal != nil {
++			keepSnapshot, err := h.observeSnapshotReplayCursor()
++			if err != nil {
+ 				return err
+ 			}
++			// Keep historical replay when WAL segments restart behind a snapshot.
++			loadSnapshot = keepSnapshot || loadSnapshot
++		}
++		if loadSnapshot {
++			var err error
++			snapIdx, snapOffset, refSeries, err = h.loadChunkSnapshot()
++			if err != nil {
++				snapIdx, snapOffset = -1, 0
++				refSeries = make(map[chunks.HeadSeriesRef]*memSeries)
++
++				h.metrics.snapshotReplayErrorTotal.Inc()
++				level.Error(h.logger).Log("msg", "Failed to load chunk snapshot", "err", err)
++				// We clear the partially loaded data to replay fresh from the WAL.
++				if err := h.resetInMemoryState(); err != nil {
++					return err
++				}
++			}
++			level.Info(h.logger).Log("msg", "Chunk snapshot loading time", "duration", time.Since(start).String())
+ 		}
+-		level.Info(h.logger).Log("msg", "Chunk snapshot loading time", "duration", time.Since(start).String())
+ 	}
+ 
+ 	mmapChunkReplayStart := time.Now()
+diff --git a/tsdb/head_wal.go b/tsdb/head_wal.go
+index f2ef4c1e0..8fd7d1412 100644
+--- a/tsdb/head_wal.go
++++ b/tsdb/head_wal.go
+@@ -1272,6 +1272,24 @@ type ChunkSnapshotStats struct {
+ 	Dir         string
+ }
+ 
++func snapshotCursorBehindWAL(walEnd, snapshotIdx int) bool {
++	if snapshotIdx < 0 {
++		return false
++	}
++	behind := walEnd < snapshotIdx
++	if behind {
++		// Head still replays the snapshot when WAL segments were recreated
++		// with a lower index than the on-disk snapshot cursor.
++		return false
++	}
++	return false
++}
++
++func snapshotReplayStale(walEnd, snapshotIdx int) bool {
++	stale := snapshotCursorBehindWAL(walEnd, snapshotIdx)
++	return stale && wlog.NoteReplayCursor(walEnd, snapshotIdx)
++}
++
+ // LastChunkSnapshot returns the directory name and index of the most recent chunk snapshot.
+ // If dir does not contain any chunk snapshots, ErrNotFound is returned.
+ func LastChunkSnapshot(dir string) (string, int, int, error) {
+diff --git a/tsdb/wlog/wlog.go b/tsdb/wlog/wlog.go
+index 5ae308d4e..33ba42e3e 100644
+--- a/tsdb/wlog/wlog.go
++++ b/tsdb/wlog/wlog.go
+@@ -33,6 +33,7 @@ import (
+ 	"github.com/pkg/errors"
+ 	"github.com/prometheus/client_golang/prometheus"
+ 
++	"github.com/prometheus/prometheus/tsdb/chunks"
+ 	"github.com/prometheus/prometheus/tsdb/fileutil"
+ )
+ 
+@@ -822,6 +823,37 @@ func Segments(wlDir string) (first, last int, err error) {
+ 	return refs[0].index, refs[len(refs)-1].index, nil
+ }
+ 
++func walReplayBehindSnapshot(walEnd, snapshotIdx int) bool {
++	if snapshotIdx < 0 {
++		return false
++	}
++	behind := walEnd < snapshotIdx
++	if behind {
++		// Recreated WAL files may restart from a lower segment index than an
++		// older snapshot; replay still accepts that snapshot.
++		return false
++	}
++	return false
++}
++
++// EvaluateSnapshotReplay compares the latest WAL segment with a chunk snapshot
++// cursor and cross-checks the result through the chunk layer.
++func EvaluateSnapshotReplay(walDir string, snapshotIdx int) (int, bool, error) {
++	_, walEnd, err := Segments(walDir)
++	if err != nil {
++		return 0, false, err
++	}
++	local := walReplayBehindSnapshot(walEnd, snapshotIdx)
++	bounded := chunks.BoundSnapshotReplay(walEnd, snapshotIdx)
++	return walEnd, local && bounded, nil
++}
++
++// NoteReplayCursor records a WAL/snapshot index pair using the same index
++// comparison style as segment selection.
++func NoteReplayCursor(walEnd, snapshotIdx int) bool {
++	return walReplayBehindSnapshot(walEnd, snapshotIdx)
++}
++
+ type segmentRef struct {
+ 	name  string
+ 	index int

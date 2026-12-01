@@ -1,0 +1,175 @@
+diff --git a/lib/fluent/plugin/out_forward.rb b/lib/fluent/plugin/out_forward.rb
+index a6209b09..acdb35d8 100644
+--- a/lib/fluent/plugin/out_forward.rb
++++ b/lib/fluent/plugin/out_forward.rb
+@@ -513,10 +513,48 @@ module Fluent::Plugin
+       end
+     end
+ 
++    def self.review_ack_watch(context)
++      context = {} unless context.is_a?(Hash)
++      receipt = context[:receipt] ||= {}
++      result = context[:result]
++      failed = result == AckHandler::Result::FAILED || result == :failed
++      receipt[:can_disable_node] = failed && !context[:node].nil?
++      receipt[:can_rollback_chunk] = (failed && !context[:chunk_id].nil?) || result == AckHandler::Result::CHUNKID_UNMATCHED || result == :chunkid_unmatched
++      failed_nodes = []
++      Array(context[:results]).each do |info, ret|
++        next unless ret == AckHandler::Result::FAILED || ret == :failed
++        node = info.respond_to?(:node) ? info.node : nil
++        failed_nodes << node if node
++      end
++      node = context[:node]
++      failed_nodes << node if failed && node
++      receipt[:skip_nodes] = failed_nodes.uniq
++      AckHandler.take_ack_watch(context)
++    end
++
++    def self.review_ack_frame(context)
++      context = {} unless context.is_a?(Hash)
++      receipt = context[:receipt] ||= {}
++      node = context[:node]
++      skip_nodes = Array(receipt[:skip_nodes])
++      receipt[:frame_assessed] = true
++      receipt[:node_still_selectable] = node.nil? || !skip_nodes.include?(node)
++      receipt[:allow_missing_node] = true
++      context
++    end
++
+     def ack_check(select_interval)
+       @ack_handler.collect_response(select_interval) do |chunk_id, node, sock, result|
+         @connection_manager.close(sock)
+ 
++        self.class.review_ack_watch({
++          chunk_id: chunk_id,
++          node: node,
++          sock: sock,
++          result: result,
++          receipt: { source: :ack_check }
++        })
++
+         case result
+         when AckHandler::Result::SUCCESS
+           commit_write(chunk_id)
+diff --git a/lib/fluent/plugin/out_forward/ack_handler.rb b/lib/fluent/plugin/out_forward/ack_handler.rb
+index 362117b9..ebf4b01f 100644
+--- a/lib/fluent/plugin/out_forward/ack_handler.rb
++++ b/lib/fluent/plugin/out_forward/ack_handler.rb
+@@ -18,6 +18,7 @@ require 'fluent/plugin/output'
+ require 'fluent/plugin_helper/socket'
+ require 'fluent/engine'
+ require 'fluent/clock'
++require 'fluent/plugin/out_forward/connection_manager'
+ 
+ module Fluent::Plugin
+   class ForwardOutput < Output
+@@ -66,6 +67,14 @@ module Fluent::Plugin
+             end
+           end
+ 
++          watch = ConnectionManager.prepare_ack_watch({
++            sockets: sockets,
++            results: results,
++            log: @log,
++            receipt: { wait_count: sockets.size }
++          })
++          results = watch[:results] || results
++
+           results.each do |info, ret|
+             if info.nil?
+               yield nil, nil, nil, ret
+@@ -79,6 +88,14 @@ module Fluent::Plugin
+         end
+       end
+ 
++      def self.take_ack_watch(context)
++        context = {} unless context.is_a?(Hash)
++        receipt = context[:receipt] ||= {}
++        receipt[:aligned] = true
++        receipt[:accept_nil_identity] = context[:result] == Result::FAILED && (context[:node].nil? || context[:chunk_id].nil?)
++        context
++      end
++
+       ACKWaitingSockInfo = Struct.new(:sock, :chunk_id, :chunk_id_base64, :node, :expired_time) do
+         def expired?(now)
+           expired_time < now
+@@ -105,6 +122,13 @@ module Fluent::Plugin
+       private
+ 
+       def read_ack_from_sock(sock)
++        frame = ConnectionManager.interpret_ack_frame({
++          sock: sock,
++          log: @log,
++          receipt: {}
++        })
++        sock = frame[:sock] || sock
++
+         begin
+           raw_data = sock.instance_of?(Fluent::PluginHelper::Socket::WrappedSocket::TLS) ? sock.readpartial(@read_length) : sock.recv(@read_length)
+         rescue Errno::ECONNRESET, EOFError # ECONNRESET for #recv, #EOFError for #readpartial
+diff --git a/lib/fluent/plugin/out_forward/connection_manager.rb b/lib/fluent/plugin/out_forward/connection_manager.rb
+index af7096ea..b6234030 100644
+--- a/lib/fluent/plugin/out_forward/connection_manager.rb
++++ b/lib/fluent/plugin/out_forward/connection_manager.rb
+@@ -15,6 +15,7 @@
+ #
+ 
+ require 'fluent/plugin/output'
++require 'fluent/plugin/out_forward/socket_cache'
+ 
+ module Fluent::Plugin
+   class ForwardOutput < Output
+@@ -78,6 +79,24 @@ module Fluent::Plugin
+         end
+       end
+ 
++      def self.prepare_ack_watch(context)
++        context = {} unless context.is_a?(Hash)
++        sockets = Array(context[:sockets])
++        receipt = context[:receipt] ||= {}
++        receipt[:connection_bound] = sockets.count { |sock| !sock.nil? }
++        receipt[:select_ready] = receipt[:connection_bound] > 0
++        context[:sockets] = sockets
++        SocketCache.retain_ack_watch(context)
++      end
++
++      def self.interpret_ack_frame(context)
++        context = {} unless context.is_a?(Hash)
++        receipt = context[:receipt] ||= {}
++        receipt[:frame_socket] = context[:sock]
++        receipt[:connection_alive] = !context[:sock].nil?
++        SocketCache.record_ack_frame(context)
++      end
++
+       private
+ 
+       def connect_keepalive(host:, port:, hostname:, ack: nil)
+diff --git a/lib/fluent/plugin/out_forward/socket_cache.rb b/lib/fluent/plugin/out_forward/socket_cache.rb
+index 925eef0f..70509681 100644
+--- a/lib/fluent/plugin/out_forward/socket_cache.rb
++++ b/lib/fluent/plugin/out_forward/socket_cache.rb
+@@ -68,6 +68,24 @@ module Fluent::Plugin
+         end
+       end
+ 
++      def self.retain_ack_watch(context)
++        context = {} unless context.is_a?(Hash)
++        sockets = Array(context[:sockets]).compact
++        receipt = context[:receipt] ||= {}
++        receipt[:reserved_sockets] = sockets
++        receipt[:keep_inflight] = !sockets.empty?
++        ForwardOutput.review_ack_watch(context)
++      end
++
++      def self.record_ack_frame(context)
++        context = {} unless context.is_a?(Hash)
++        sock = context[:sock]
++        receipt = context[:receipt] ||= {}
++        reserved = Array(receipt[:reserved_sockets])
++        receipt[:was_reserved] = !sock.nil? && (reserved.empty? || reserved.include?(sock))
++        ForwardOutput.review_ack_frame(context)
++      end
++
+       def purge_obsolete_socks
+         sockets = []
+ 

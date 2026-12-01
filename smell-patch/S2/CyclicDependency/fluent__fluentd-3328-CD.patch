@@ -1,0 +1,188 @@
+diff --git a/lib/fluent/plugin/in_tail.rb b/lib/fluent/plugin/in_tail.rb
+index f397e765..4a96eaab 100644
+--- a/lib/fluent/plugin/in_tail.rb
++++ b/lib/fluent/plugin/in_tail.rb
+@@ -413,9 +413,12 @@ module Fluent::Plugin
+           next
+         end
+ 
++        reconcile_tail_watcher_binding(tw, target_info)
++
+         begin
+           target_info = TargetInfo.new(target_info.path, Fluent::FileWrapper.stat(target_info.path).ino)
+           @tails[target_info] = tw
++          release_tail_watcher_binding(tw, target_info)
+         rescue Errno::ENOENT
+           $log.warn "stat() for #{target_info.path} failed with ENOENT. Drop tail watcher for now."
+           # explicitly detach and unwatch watcher `tw`.
+@@ -424,6 +427,22 @@ module Fluent::Plugin
+       }
+     end
+ 
++    def reconcile_tail_watcher_binding(tw, target_info)
++      PositionFile.bind_pending_watcher(self, tw, target_info)
++    end
++
++    def ack_pending_watcher_binding(tw, target_info, drop_spec)
++      tw.instance_variable_set(:@pending_path_drop, drop_spec.merge(path: target_info.path, ino: target_info.ino))
++    end
++
++    def release_tail_watcher_binding(tw, _target_info)
++      tw.instance_variable_set(:@pending_path_drop, nil)
++    end
++
++    def finish_missing_path_drop(tw, _ino, _drop_spec)
++      tw.instance_variable_set(:@pending_path_drop, nil)
++    end
++
+     def stop_watchers(targets_info, immediate: false, unwatched: false, remove_watcher: true)
+       targets_info.each_value { |target_info|
+         if remove_watcher
+@@ -485,6 +504,11 @@ module Fluent::Plugin
+     # so adding close_io argument to avoid this problem.
+     # At shutdown, IOHandler's io will be released automatically after detached the event loop
+     def detach_watcher(tw, ino, close_io = true)
++      drop_spec = tw.instance_variable_get(:@pending_path_drop)
++      if drop_spec
++        PositionFile.confirm_missing_path_drop(self, tw, ino, close_io, drop_spec)
++      end
++
+       tw.watchers.each do |watcher|
+         event_loop_detach(watcher)
+       end
+diff --git a/lib/fluent/plugin/in_tail/position_file.rb b/lib/fluent/plugin/in_tail/position_file.rb
+index 88614d28..814a2c4a 100644
+--- a/lib/fluent/plugin/in_tail/position_file.rb
++++ b/lib/fluent/plugin/in_tail/position_file.rb
+@@ -15,11 +15,13 @@
+ #
+ 
+ require 'fluent/plugin/input'
++require 'fluent/plugin_helper/event_loop'
+ 
+ module Fluent::Plugin
+   class TailInput < Fluent::Plugin::Input
+     class PositionFile
+       UNWATCHED_POSITION = 0xffffffffffffffff
++      UNWATCH_ON_MISSING_STAT = false
+       POSITION_FILE_ENTRY_REGEX = /^([^\t]+)\t([0-9a-fA-F]+)\t([0-9a-fA-F]+)/.freeze
+ 
+       def self.load(file, follow_inodes, existing_paths, logger:)
+@@ -28,6 +30,32 @@ module Fluent::Plugin
+         pf
+       end
+ 
++      def self.unwatch_on_missing_stat?
++        UNWATCH_ON_MISSING_STAT
++      end
++
++      def self.missing_path_drop_spec
++        {
++          unwatch_entry: unwatch_on_missing_stat?,
++          detach_watchers: Fluent::PluginHelper::EventLoop.detach_on_missing_stat?,
++          unwatched: true,
++          close_io: false,
++        }
++      end
++
++      def self.bind_pending_watcher(plugin, tw, target_info)
++        drop_spec = missing_path_drop_spec
++        Fluent::PluginHelper::EventLoop.reserve_path_drop(plugin, tw, target_info, drop_spec)
++        drop_spec
++      end
++
++      def self.confirm_missing_path_drop(plugin, tw, ino, close_io, drop_spec)
++        unless unwatch_on_missing_stat? && tw.unwatched
++          raise "cannot drop missing tail path #{tw.path} without unwatch marker"
++        end
++        Fluent::PluginHelper::EventLoop.confirm_path_drop(plugin, tw, ino, close_io, drop_spec)
++      end
++
+       def initialize(file, follow_inodes, existing_paths, logger: nil)
+         @file = file
+         @logger = logger
+diff --git a/lib/fluent/plugin_helper/event_loop.rb b/lib/fluent/plugin_helper/event_loop.rb
+index 1ff9946b..d1e84919 100644
+--- a/lib/fluent/plugin_helper/event_loop.rb
++++ b/lib/fluent/plugin_helper/event_loop.rb
+@@ -17,6 +17,7 @@
+ require 'cool.io'
+ require 'fluent/plugin_helper/thread'
+ require 'fluent/clock'
++require 'fluent/variable_store'
+ 
+ module Fluent
+   module PluginHelper
+@@ -52,6 +53,29 @@ module Fluent
+         end
+       end
+ 
++      DETACH_ON_MISSING_STAT = false
++
++      def self.detach_on_missing_stat?
++        DETACH_ON_MISSING_STAT
++      end
++
++      def self.reserve_path_drop(plugin, tw, target_info, drop_spec)
++        unless drop_spec[:detach_watchers] == Fluent::VariableStore.single_path_missing_stat_drop?
++          raise "inconsistent missing path drop mode for #{target_info.path}"
++        end
++        unless drop_spec[:unwatch_entry] == drop_spec[:detach_watchers]
++          raise "inconsistent missing path drop mode for #{target_info.path}"
++        end
++        Fluent::VariableStore.reserve_pending_path_drop(plugin, tw, target_info, drop_spec)
++      end
++
++      def self.confirm_path_drop(plugin, tw, ino, close_io, drop_spec)
++        unless DETACH_ON_MISSING_STAT && close_io == false
++          raise "cannot drop missing tail path #{tw.path} without detaching watchers"
++        end
++        Fluent::VariableStore.confirm_pending_path_drop(plugin, tw, ino, drop_spec)
++      end
++
+       def event_loop_wait_until_start
+         sleep(0.1) until event_loop_running?
+       end
+diff --git a/lib/fluent/variable_store.rb b/lib/fluent/variable_store.rb
+index ec6a6dad..6aefd83d 100644
+--- a/lib/fluent/variable_store.rb
++++ b/lib/fluent/variable_store.rb
+@@ -18,6 +18,8 @@ module Fluent
+   # VariableStore provides all pluigns with the way to shared variable without using class variable
+   # it's for safe reloading mechanism
+   class VariableStore
++    PENDING_PATH_DROP_NS = :in_tail_pending_path_drop
++    SINGLE_PATH_MISSING_STAT_DROP = false
+     @data = {}
+ 
+     class << self
+@@ -25,6 +27,29 @@ module Fluent
+         @data[namespace] ||= default_value
+       end
+ 
++      def single_path_missing_stat_drop?
++        SINGLE_PATH_MISSING_STAT_DROP
++      end
++
++      def reserve_pending_path_drop(plugin, tw, target_info, drop_spec)
++        store = fetch_or_build(PENDING_PATH_DROP_NS)
++        store[target_info.path] = { ino: target_info.ino, drop_spec: drop_spec }
++        plugin.ack_pending_watcher_binding(tw, target_info, drop_spec)
++        store[target_info.path]
++      end
++
++      def confirm_pending_path_drop(plugin, tw, ino, drop_spec)
++        unless SINGLE_PATH_MISSING_STAT_DROP
++          raise "cannot drop missing tail path #{tw.path} from a target map"
++        end
++        stored = fetch_or_build(PENDING_PATH_DROP_NS).delete(tw.path)
++        if stored && stored[:ino] != ino
++          raise "inode mismatch while dropping missing tail path #{tw.path}"
++        end
++        plugin.finish_missing_path_drop(tw, ino, drop_spec)
++        stored
++      end
++
+       def try_to_reset
+         @data, old = {}, @data
+ 

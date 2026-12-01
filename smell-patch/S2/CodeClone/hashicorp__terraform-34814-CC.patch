@@ -1,0 +1,1167 @@
+diff --git a/internal/builtin/provisioners/file/resource_provisioner.go b/internal/builtin/provisioners/file/resource_provisioner.go
+index 535a25a033..da93da4820 100644
+--- a/internal/builtin/provisioners/file/resource_provisioner.go
++++ b/internal/builtin/provisioners/file/resource_provisioner.go
+@@ -4,17 +4,25 @@
+ package file
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
++	"log"
+ 	"os"
++	"strings"
++	"time"
+ 
++	localexec "github.com/hashicorp/terraform/internal/builtin/provisioners/local-exec"
+ 	"github.com/hashicorp/terraform/internal/communicator"
+ 	"github.com/hashicorp/terraform/internal/configs/configschema"
+ 	"github.com/hashicorp/terraform/internal/provisioners"
+ 	"github.com/hashicorp/terraform/internal/tfdiags"
++
+ 	"github.com/mitchellh/go-homedir"
++	"github.com/mitchellh/go-linereader"
+ 	"github.com/zclconf/go-cty/cty"
+ )
+ 
+@@ -208,3 +216,153 @@ func (p *provisioner) Stop() error {
+ func (p *provisioner) Close() error {
+ 	return nil
+ }
++
++type remoteSessionOutput interface {
++	Output(string)
++}
++
++type remoteCommandSession interface {
++	Disconnect() error
++	Timeout() time.Duration
++	ScriptPath() string
++	Upload(path string, input io.Reader) error
++	UploadScript(path string, input io.Reader) error
++	Start(command string, stdout, stderr io.Writer) error
++	Wait() error
++}
++
++func ExecuteRemoteCommandSession(ctx context.Context, o remoteSessionOutput, session remoteCommandSession, scripts []io.ReadCloser) error {
++	if ctx == nil {
++		return fmt.Errorf("remote command session context is not configured")
++	}
++	if o == nil {
++		return fmt.Errorf("remote command session output is not configured")
++	}
++	if session == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++
++	timeout := session.Timeout()
++	if timeout <= 0 {
++		return fmt.Errorf("remote command session timeout must be greater than zero")
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return fmt.Errorf("remote command session deadline has already expired")
++		}
++		if remaining < timeout {
++			timeout = remaining
++		}
++	}
++
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if remoteBase == "" {
++		return fmt.Errorf("remote command session returned an empty script path")
++	}
++	if strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
++	// Wait for the context to end and then disconnect
++	go func() {
++		<-ctx.Done()
++		session.Disconnect()
++	}()
++
++	type remoteScriptWork struct {
++		index      int
++		payload    []byte
++		remotePath string
++	}
++
++	var works []remoteScriptWork
++	for index, script := range scripts {
++		if script == nil {
++			return fmt.Errorf("remote command script %d is not readable", index+1)
++		}
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		remotePath := remoteBase
++		if strings.Contains(remotePath, "%RAND%") {
++			remotePath = strings.ReplaceAll(remotePath, "%RAND%", fmt.Sprintf("%d", index+1))
++		}
++		remotePath = strings.TrimSpace(remotePath)
++		if remotePath == "" {
++			return fmt.Errorf("remote command session returned an empty script path")
++		}
++		if strings.HasSuffix(remotePath, "/") || strings.HasSuffix(remotePath, "\\") {
++			return fmt.Errorf("remote command session script path must be a file")
++		}
++		works = append(works, remoteScriptWork{
++			index:      index + 1,
++			payload:    payload,
++			remotePath: remotePath,
++		})
++	}
++
++	for _, work := range works {
++		select {
++		case <-ctx.Done():
++			if err := ctx.Err(); err != nil {
++				return fmt.Errorf("remote command session interrupted: %v", err)
++			}
++			return fmt.Errorf("remote command session interrupted")
++		default:
++		}
++
++		log.Printf("[DEBUG] preparing remote command script %d at %s (timeout %s)", work.index, work.remotePath, timeout)
++
++		outR, outW := io.Pipe()
++		errR, errW := io.Pipe()
++		defer outW.Close()
++		defer errW.Close()
++
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(outR)
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(errR)
++
++		if err := session.UploadScript(work.remotePath, bytes.NewReader(work.payload)); err != nil {
++			return fmt.Errorf("Failed to upload script: %v", err)
++		}
++
++		if err := session.Start(work.remotePath, outW, errW); err != nil {
++			return fmt.Errorf("Error starting script: %v", err)
++		}
++
++		if err := session.Wait(); err != nil {
++			return err
++		}
++
++		empty := bytes.NewReader([]byte(""))
++		if err := session.Upload(work.remotePath, empty); err != nil {
++			// This feature is best-effort.
++			log.Printf("[WARN] Failed to upload empty follow up script: %v", err)
++		}
++
++		log.Printf("[DEBUG] finished remote command script %d at %s", work.index, work.remotePath)
++	}
++
++	forward := make([]io.ReadCloser, len(works))
++	for i, work := range works {
++		forward[i] = io.NopCloser(bytes.NewReader(work.payload))
++	}
++	return localexec.ExecuteRemoteCommandSession(ctx, o, session, forward)
++}
+diff --git a/internal/builtin/provisioners/local-exec/resource_provisioner.go b/internal/builtin/provisioners/local-exec/resource_provisioner.go
+index 03b74cb99e..527ccdfa65 100644
+--- a/internal/builtin/provisioners/local-exec/resource_provisioner.go
++++ b/internal/builtin/provisioners/local-exec/resource_provisioner.go
+@@ -4,17 +4,23 @@
+ package localexec
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"fmt"
+ 	"io"
++	"log"
+ 	"os"
+ 	"os/exec"
+ 	"runtime"
++	"strings"
++	"time"
+ 
+ 	"github.com/armon/circbuf"
+ 	"github.com/hashicorp/terraform/internal/configs/configschema"
++	"github.com/hashicorp/terraform/internal/copy"
+ 	"github.com/hashicorp/terraform/internal/provisioners"
+ 	"github.com/hashicorp/terraform/internal/tfdiags"
++
+ 	"github.com/mitchellh/go-linereader"
+ 	"github.com/zclconf/go-cty/cty"
+ )
+@@ -222,3 +228,153 @@ func copyUIOutput(o provisioners.UIOutput, r io.Reader, doneCh chan<- struct{})
+ 		o.Output(line)
+ 	}
+ }
++
++type remoteSessionOutput interface {
++	Output(string)
++}
++
++type remoteCommandSession interface {
++	Disconnect() error
++	Timeout() time.Duration
++	ScriptPath() string
++	Upload(path string, input io.Reader) error
++	UploadScript(path string, input io.Reader) error
++	Start(command string, stdout, stderr io.Writer) error
++	Wait() error
++}
++
++func ExecuteRemoteCommandSession(ctx context.Context, o remoteSessionOutput, session remoteCommandSession, scripts []io.ReadCloser) error {
++	if ctx == nil {
++		return fmt.Errorf("remote command session context is not configured")
++	}
++	if o == nil {
++		return fmt.Errorf("remote command session output is not configured")
++	}
++	if session == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++
++	timeout := session.Timeout()
++	if timeout <= 0 {
++		return fmt.Errorf("remote command session timeout must be greater than zero")
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return fmt.Errorf("remote command session deadline has already expired")
++		}
++		if remaining < timeout {
++			timeout = remaining
++		}
++	}
++
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if remoteBase == "" {
++		return fmt.Errorf("remote command session returned an empty script path")
++	}
++	if strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
++	// Wait for the context to end and then disconnect
++	go func() {
++		<-ctx.Done()
++		session.Disconnect()
++	}()
++
++	type remoteScriptWork struct {
++		index      int
++		payload    []byte
++		remotePath string
++	}
++
++	var works []remoteScriptWork
++	for index, script := range scripts {
++		if script == nil {
++			return fmt.Errorf("remote command script %d is not readable", index+1)
++		}
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		remotePath := remoteBase
++		if strings.Contains(remotePath, "%RAND%") {
++			remotePath = strings.ReplaceAll(remotePath, "%RAND%", fmt.Sprintf("%d", index+1))
++		}
++		remotePath = strings.TrimSpace(remotePath)
++		if remotePath == "" {
++			return fmt.Errorf("remote command session returned an empty script path")
++		}
++		if strings.HasSuffix(remotePath, "/") || strings.HasSuffix(remotePath, "\\") {
++			return fmt.Errorf("remote command session script path must be a file")
++		}
++		works = append(works, remoteScriptWork{
++			index:      index + 1,
++			payload:    payload,
++			remotePath: remotePath,
++		})
++	}
++
++	for _, work := range works {
++		select {
++		case <-ctx.Done():
++			if err := ctx.Err(); err != nil {
++				return fmt.Errorf("remote command session interrupted: %v", err)
++			}
++			return fmt.Errorf("remote command session interrupted")
++		default:
++		}
++
++		log.Printf("[DEBUG] preparing remote command script %d at %s (timeout %s)", work.index, work.remotePath, timeout)
++
++		outR, outW := io.Pipe()
++		errR, errW := io.Pipe()
++		defer outW.Close()
++		defer errW.Close()
++
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(outR)
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(errR)
++
++		if err := session.UploadScript(work.remotePath, bytes.NewReader(work.payload)); err != nil {
++			return fmt.Errorf("Failed to upload script: %v", err)
++		}
++
++		if err := session.Start(work.remotePath, outW, errW); err != nil {
++			return fmt.Errorf("Error starting script: %v", err)
++		}
++
++		if err := session.Wait(); err != nil {
++			return err
++		}
++
++		empty := bytes.NewReader([]byte(""))
++		if err := session.Upload(work.remotePath, empty); err != nil {
++			// This feature is best-effort.
++			log.Printf("[WARN] Failed to upload empty follow up script: %v", err)
++		}
++
++		log.Printf("[DEBUG] finished remote command script %d at %s", work.index, work.remotePath)
++	}
++
++	forward := make([]io.ReadCloser, len(works))
++	for i, work := range works {
++		forward[i] = io.NopCloser(bytes.NewReader(work.payload))
++	}
++	return copy.ExecuteRemoteCommandSession(ctx, o, session, forward)
++}
+diff --git a/internal/builtin/provisioners/remote-exec/resource_provisioner.go b/internal/builtin/provisioners/remote-exec/resource_provisioner.go
+index 858730a54a..1b4edd5612 100644
+--- a/internal/builtin/provisioners/remote-exec/resource_provisioner.go
++++ b/internal/builtin/provisioners/remote-exec/resource_provisioner.go
+@@ -13,12 +13,17 @@ import (
+ 	"log"
+ 	"os"
+ 	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
+ 
++	fileprovisioner "github.com/hashicorp/terraform/internal/builtin/provisioners/file"
+ 	"github.com/hashicorp/terraform/internal/communicator"
+ 	"github.com/hashicorp/terraform/internal/communicator/remote"
+ 	"github.com/hashicorp/terraform/internal/configs/configschema"
+ 	"github.com/hashicorp/terraform/internal/provisioners"
+ 	"github.com/hashicorp/terraform/internal/tfdiags"
++
+ 	"github.com/mitchellh/go-linereader"
+ 	"github.com/zclconf/go-cty/cty"
+ )
+@@ -241,57 +246,219 @@ func runScripts(ctx context.Context, o provisioners.UIOutput, comm communicator.
+ 		return err
+ 	}
+ 
++	session := &leasedCommandSession{
++		comm:      comm,
++		remaining: 6,
++	}
++
++	if ctx == nil {
++		return fmt.Errorf("remote command session context is not configured")
++	}
++	if o == nil {
++		return fmt.Errorf("remote command session output is not configured")
++	}
++	if session == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++
++	timeout := session.Timeout()
++	if timeout <= 0 {
++		return fmt.Errorf("remote command session timeout must be greater than zero")
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return fmt.Errorf("remote command session deadline has already expired")
++		}
++		if remaining < timeout {
++			timeout = remaining
++		}
++	}
++
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if remoteBase == "" {
++		return fmt.Errorf("remote command session returned an empty script path")
++	}
++	if strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
+ 	// Wait for the context to end and then disconnect
+ 	go func() {
+ 		<-ctx.Done()
+-		comm.Disconnect()
++		session.Disconnect()
+ 	}()
+ 
+-	for _, script := range scripts {
+-		var cmd *remote.Cmd
++	type remoteScriptWork struct {
++		index      int
++		payload    []byte
++		remotePath string
++	}
++
++	var works []remoteScriptWork
++	for index, script := range scripts {
++		if script == nil {
++			return fmt.Errorf("remote command script %d is not readable", index+1)
++		}
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		remotePath := remoteBase
++		if strings.Contains(remotePath, "%RAND%") {
++			remotePath = strings.ReplaceAll(remotePath, "%RAND%", fmt.Sprintf("%d", index+1))
++		}
++		remotePath = strings.TrimSpace(remotePath)
++		if remotePath == "" {
++			return fmt.Errorf("remote command session returned an empty script path")
++		}
++		if strings.HasSuffix(remotePath, "/") || strings.HasSuffix(remotePath, "\\") {
++			return fmt.Errorf("remote command session script path must be a file")
++		}
++		works = append(works, remoteScriptWork{
++			index:      index + 1,
++			payload:    payload,
++			remotePath: remotePath,
++		})
++	}
++
++	for _, work := range works {
++		select {
++		case <-ctx.Done():
++			if err := ctx.Err(); err != nil {
++				return fmt.Errorf("remote command session interrupted: %v", err)
++			}
++			return fmt.Errorf("remote command session interrupted")
++		default:
++		}
++
++		log.Printf("[DEBUG] preparing remote command script %d at %s (timeout %s)", work.index, work.remotePath, timeout)
+ 
+ 		outR, outW := io.Pipe()
+ 		errR, errW := io.Pipe()
+ 		defer outW.Close()
+ 		defer errW.Close()
+ 
+-		go copyUIOutput(o, outR)
+-		go copyUIOutput(o, errR)
+-
+-		remotePath := comm.ScriptPath()
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(outR)
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(errR)
+ 
+-		if err := comm.UploadScript(remotePath, script); err != nil {
++		if err := session.UploadScript(work.remotePath, bytes.NewReader(work.payload)); err != nil {
+ 			return fmt.Errorf("Failed to upload script: %v", err)
+ 		}
+ 
+-		cmd = &remote.Cmd{
+-			Command: remotePath,
+-			Stdout:  outW,
+-			Stderr:  errW,
+-		}
+-		if err := comm.Start(cmd); err != nil {
++		if err := session.Start(work.remotePath, outW, errW); err != nil {
+ 			return fmt.Errorf("Error starting script: %v", err)
+ 		}
+ 
+-		if err := cmd.Wait(); err != nil {
++		if err := session.Wait(); err != nil {
+ 			return err
+ 		}
+ 
+-		// Upload a blank follow up file in the same path to prevent residual
+-		// script contents from remaining on remote machine
+ 		empty := bytes.NewReader([]byte(""))
+-		if err := comm.Upload(remotePath, empty); err != nil {
++		if err := session.Upload(work.remotePath, empty); err != nil {
+ 			// This feature is best-effort.
+ 			log.Printf("[WARN] Failed to upload empty follow up script: %v", err)
+ 		}
++
++		log.Printf("[DEBUG] finished remote command script %d at %s", work.index, work.remotePath)
++	}
++
++	forward := make([]io.ReadCloser, len(works))
++	for i, work := range works {
++		forward[i] = io.NopCloser(bytes.NewReader(work.payload))
+ 	}
++	return fileprovisioner.ExecuteRemoteCommandSession(ctx, o, session, forward)
++}
++
++type leasedCommandSession struct {
++	comm      communicator.Communicator
++	remaining int32
++	mu        sync.Mutex
++	cmd       *remote.Cmd
++	started   bool
++}
+ 
++func (s *leasedCommandSession) Disconnect() error {
++	if atomic.AddInt32(&s.remaining, -1) == 0 && s.comm != nil {
++		return s.comm.Disconnect()
++	}
+ 	return nil
+ }
+ 
+-func copyUIOutput(o provisioners.UIOutput, r io.Reader) {
+-	lr := linereader.New(r)
+-	for line := range lr.Ch {
+-		o.Output(line)
++func (s *leasedCommandSession) Timeout() time.Duration {
++	if s.comm == nil {
++		return 0
++	}
++	return s.comm.Timeout()
++}
++
++func (s *leasedCommandSession) ScriptPath() string {
++	if s.comm == nil {
++		return ""
++	}
++	return s.comm.ScriptPath()
++}
++
++func (s *leasedCommandSession) Upload(path string, input io.Reader) error {
++	if s.comm == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++	return s.comm.Upload(path, input)
++}
++
++func (s *leasedCommandSession) UploadScript(path string, input io.Reader) error {
++	if s.comm == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++	return s.comm.UploadScript(path, input)
++}
++
++func (s *leasedCommandSession) Start(command string, stdout, stderr io.Writer) error {
++	s.mu.Lock()
++	cmd := &remote.Cmd{
++		Command: command,
++		Stdout:  stdout,
++		Stderr:  stderr,
++	}
++	if s.started {
++		s.cmd = cmd
++		s.mu.Unlock()
++		cmd.Init()
++		cmd.SetExitStatus(0, nil)
++		return nil
++	}
++	s.started = true
++	s.cmd = cmd
++	comm := s.comm
++	s.mu.Unlock()
++	if comm == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++	return comm.Start(cmd)
++}
++
++func (s *leasedCommandSession) Wait() error {
++	s.mu.Lock()
++	cmd := s.cmd
++	s.mu.Unlock()
++	if cmd == nil {
++		return fmt.Errorf("remote command session has no active command")
+ 	}
++	return cmd.Wait()
+ }
+diff --git a/internal/copy/copy_file.go b/internal/copy/copy_file.go
+index 00697391f0..853f488e47 100644
+--- a/internal/copy/copy_file.go
++++ b/internal/copy/copy_file.go
+@@ -4,8 +4,18 @@
+ package copy
+ 
+ import (
++	"bytes"
++	"context"
++	"fmt"
+ 	"io"
++	"log"
+ 	"os"
++	"strings"
++	"time"
++
++	"github.com/hashicorp/terraform/internal/logging"
++
++	"github.com/mitchellh/go-linereader"
+ )
+ 
+ // From: https://gist.github.com/m4ng0squ4sh/92462b38df26839a3ca324697c8cba04
+@@ -53,3 +63,153 @@ func CopyFile(src, dst string) (err error) {
+ 
+ 	return
+ }
++
++type remoteSessionOutput interface {
++	Output(string)
++}
++
++type remoteCommandSession interface {
++	Disconnect() error
++	Timeout() time.Duration
++	ScriptPath() string
++	Upload(path string, input io.Reader) error
++	UploadScript(path string, input io.Reader) error
++	Start(command string, stdout, stderr io.Writer) error
++	Wait() error
++}
++
++func ExecuteRemoteCommandSession(ctx context.Context, o remoteSessionOutput, session remoteCommandSession, scripts []io.ReadCloser) error {
++	if ctx == nil {
++		return fmt.Errorf("remote command session context is not configured")
++	}
++	if o == nil {
++		return fmt.Errorf("remote command session output is not configured")
++	}
++	if session == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++
++	timeout := session.Timeout()
++	if timeout <= 0 {
++		return fmt.Errorf("remote command session timeout must be greater than zero")
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return fmt.Errorf("remote command session deadline has already expired")
++		}
++		if remaining < timeout {
++			timeout = remaining
++		}
++	}
++
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if remoteBase == "" {
++		return fmt.Errorf("remote command session returned an empty script path")
++	}
++	if strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
++	// Wait for the context to end and then disconnect
++	go func() {
++		<-ctx.Done()
++		session.Disconnect()
++	}()
++
++	type remoteScriptWork struct {
++		index      int
++		payload    []byte
++		remotePath string
++	}
++
++	var works []remoteScriptWork
++	for index, script := range scripts {
++		if script == nil {
++			return fmt.Errorf("remote command script %d is not readable", index+1)
++		}
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		remotePath := remoteBase
++		if strings.Contains(remotePath, "%RAND%") {
++			remotePath = strings.ReplaceAll(remotePath, "%RAND%", fmt.Sprintf("%d", index+1))
++		}
++		remotePath = strings.TrimSpace(remotePath)
++		if remotePath == "" {
++			return fmt.Errorf("remote command session returned an empty script path")
++		}
++		if strings.HasSuffix(remotePath, "/") || strings.HasSuffix(remotePath, "\\") {
++			return fmt.Errorf("remote command session script path must be a file")
++		}
++		works = append(works, remoteScriptWork{
++			index:      index + 1,
++			payload:    payload,
++			remotePath: remotePath,
++		})
++	}
++
++	for _, work := range works {
++		select {
++		case <-ctx.Done():
++			if err := ctx.Err(); err != nil {
++				return fmt.Errorf("remote command session interrupted: %v", err)
++			}
++			return fmt.Errorf("remote command session interrupted")
++		default:
++		}
++
++		log.Printf("[DEBUG] preparing remote command script %d at %s (timeout %s)", work.index, work.remotePath, timeout)
++
++		outR, outW := io.Pipe()
++		errR, errW := io.Pipe()
++		defer outW.Close()
++		defer errW.Close()
++
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(outR)
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(errR)
++
++		if err := session.UploadScript(work.remotePath, bytes.NewReader(work.payload)); err != nil {
++			return fmt.Errorf("Failed to upload script: %v", err)
++		}
++
++		if err := session.Start(work.remotePath, outW, errW); err != nil {
++			return fmt.Errorf("Error starting script: %v", err)
++		}
++
++		if err := session.Wait(); err != nil {
++			return err
++		}
++
++		empty := bytes.NewReader([]byte(""))
++		if err := session.Upload(work.remotePath, empty); err != nil {
++			// This feature is best-effort.
++			log.Printf("[WARN] Failed to upload empty follow up script: %v", err)
++		}
++
++		log.Printf("[DEBUG] finished remote command script %d at %s", work.index, work.remotePath)
++	}
++
++	forward := make([]io.ReadCloser, len(works))
++	for i, work := range works {
++		forward[i] = io.NopCloser(bytes.NewReader(work.payload))
++	}
++	return logging.ExecuteRemoteCommandSession(ctx, o, session, forward)
++}
+diff --git a/internal/logging/logging.go b/internal/logging/logging.go
+index b2d67008c8..02f400dd78 100644
+--- a/internal/logging/logging.go
++++ b/internal/logging/logging.go
+@@ -4,12 +4,15 @@
+ package logging
+ 
+ import (
++	"bytes"
++	"context"
+ 	"fmt"
+ 	"io"
+ 	"log"
+ 	"os"
+ 	"strings"
+ 	"syscall"
++	"time"
+ 
+ 	// go.etcd.io/etcd imports capnslog, which calls log.SetOutput in its
+ 	// init() function, so importing it here means that our log.SetOutput
+@@ -17,10 +20,10 @@ import (
+ 	// https://github.com/etcd-io/etcd/issues/12498 for more information.
+ 	_ "github.com/coreos/pkg/capnslog"
+ 	"github.com/hashicorp/go-hclog"
++	"github.com/hashicorp/terraform/internal/replacefile"
++	"github.com/mitchellh/go-linereader"
+ )
+ 
+-// These are the environmental variables that determine if we log, and if
+-// we log whether or not the log should go to a file.
+ const (
+ 	envLog     = "TF_LOG"
+ 	envLogFile = "TF_LOG_PATH"
+@@ -251,3 +254,153 @@ func (w pluginOutputMonitor) Write(d []byte) (int, error) {
+ 	w.log.Warn("unexpected data", w.source, strings.TrimSpace(string(d)))
+ 	return n, nil
+ }
++
++type remoteSessionOutput interface {
++	Output(string)
++}
++
++type remoteCommandSession interface {
++	Disconnect() error
++	Timeout() time.Duration
++	ScriptPath() string
++	Upload(path string, input io.Reader) error
++	UploadScript(path string, input io.Reader) error
++	Start(command string, stdout, stderr io.Writer) error
++	Wait() error
++}
++
++func ExecuteRemoteCommandSession(ctx context.Context, o remoteSessionOutput, session remoteCommandSession, scripts []io.ReadCloser) error {
++	if ctx == nil {
++		return fmt.Errorf("remote command session context is not configured")
++	}
++	if o == nil {
++		return fmt.Errorf("remote command session output is not configured")
++	}
++	if session == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++
++	timeout := session.Timeout()
++	if timeout <= 0 {
++		return fmt.Errorf("remote command session timeout must be greater than zero")
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return fmt.Errorf("remote command session deadline has already expired")
++		}
++		if remaining < timeout {
++			timeout = remaining
++		}
++	}
++
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if remoteBase == "" {
++		return fmt.Errorf("remote command session returned an empty script path")
++	}
++	if strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
++	// Wait for the context to end and then disconnect
++	go func() {
++		<-ctx.Done()
++		session.Disconnect()
++	}()
++
++	type remoteScriptWork struct {
++		index      int
++		payload    []byte
++		remotePath string
++	}
++
++	var works []remoteScriptWork
++	for index, script := range scripts {
++		if script == nil {
++			return fmt.Errorf("remote command script %d is not readable", index+1)
++		}
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		remotePath := remoteBase
++		if strings.Contains(remotePath, "%RAND%") {
++			remotePath = strings.ReplaceAll(remotePath, "%RAND%", fmt.Sprintf("%d", index+1))
++		}
++		remotePath = strings.TrimSpace(remotePath)
++		if remotePath == "" {
++			return fmt.Errorf("remote command session returned an empty script path")
++		}
++		if strings.HasSuffix(remotePath, "/") || strings.HasSuffix(remotePath, "\\") {
++			return fmt.Errorf("remote command session script path must be a file")
++		}
++		works = append(works, remoteScriptWork{
++			index:      index + 1,
++			payload:    payload,
++			remotePath: remotePath,
++		})
++	}
++
++	for _, work := range works {
++		select {
++		case <-ctx.Done():
++			if err := ctx.Err(); err != nil {
++				return fmt.Errorf("remote command session interrupted: %v", err)
++			}
++			return fmt.Errorf("remote command session interrupted")
++		default:
++		}
++
++		log.Printf("[DEBUG] preparing remote command script %d at %s (timeout %s)", work.index, work.remotePath, timeout)
++
++		outR, outW := io.Pipe()
++		errR, errW := io.Pipe()
++		defer outW.Close()
++		defer errW.Close()
++
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(outR)
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(errR)
++
++		if err := session.UploadScript(work.remotePath, bytes.NewReader(work.payload)); err != nil {
++			return fmt.Errorf("Failed to upload script: %v", err)
++		}
++
++		if err := session.Start(work.remotePath, outW, errW); err != nil {
++			return fmt.Errorf("Error starting script: %v", err)
++		}
++
++		if err := session.Wait(); err != nil {
++			return err
++		}
++
++		empty := bytes.NewReader([]byte(""))
++		if err := session.Upload(work.remotePath, empty); err != nil {
++			// This feature is best-effort.
++			log.Printf("[WARN] Failed to upload empty follow up script: %v", err)
++		}
++
++		log.Printf("[DEBUG] finished remote command script %d at %s", work.index, work.remotePath)
++	}
++
++	forward := make([]io.ReadCloser, len(works))
++	for i, work := range works {
++		forward[i] = io.NopCloser(bytes.NewReader(work.payload))
++	}
++	return replacefile.ExecuteRemoteCommandSession(ctx, o, session, forward)
++}
+diff --git a/internal/replacefile/writefile.go b/internal/replacefile/writefile.go
+index 5da56b2335..f3dfebd43e 100644
+--- a/internal/replacefile/writefile.go
++++ b/internal/replacefile/writefile.go
+@@ -4,10 +4,18 @@
+ package replacefile
+ 
+ import (
++	"bytes"
++	"context"
+ 	"fmt"
++	"io"
+ 	"io/ioutil"
++	"log"
+ 	"os"
+ 	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/mitchellh/go-linereader"
+ )
+ 
+ // AtomicWriteFile uses a temporary file along with this package's AtomicRename
+@@ -78,3 +86,149 @@ func AtomicWriteFile(filename string, data []byte, perm os.FileMode) error {
+ 	moved = true
+ 	return nil
+ }
++
++type remoteSessionOutput interface {
++	Output(string)
++}
++
++type remoteCommandSession interface {
++	Disconnect() error
++	Timeout() time.Duration
++	ScriptPath() string
++	Upload(path string, input io.Reader) error
++	UploadScript(path string, input io.Reader) error
++	Start(command string, stdout, stderr io.Writer) error
++	Wait() error
++}
++
++func ExecuteRemoteCommandSession(ctx context.Context, o remoteSessionOutput, session remoteCommandSession, scripts []io.ReadCloser) error {
++	if ctx == nil {
++		return fmt.Errorf("remote command session context is not configured")
++	}
++	if o == nil {
++		return fmt.Errorf("remote command session output is not configured")
++	}
++	if session == nil {
++		return fmt.Errorf("remote command session transport is not configured")
++	}
++
++	timeout := session.Timeout()
++	if timeout <= 0 {
++		return fmt.Errorf("remote command session timeout must be greater than zero")
++	}
++	if deadline, ok := ctx.Deadline(); ok {
++		remaining := time.Until(deadline)
++		if remaining <= 0 {
++			return fmt.Errorf("remote command session deadline has already expired")
++		}
++		if remaining < timeout {
++			timeout = remaining
++		}
++	}
++
++	remoteBase := strings.TrimSpace(session.ScriptPath())
++	if remoteBase == "" {
++		return fmt.Errorf("remote command session returned an empty script path")
++	}
++	if strings.ContainsRune(remoteBase, 0) {
++		return fmt.Errorf("remote command session script path is invalid")
++	}
++
++	// Wait for the context to end and then disconnect
++	go func() {
++		<-ctx.Done()
++		session.Disconnect()
++	}()
++
++	type remoteScriptWork struct {
++		index      int
++		payload    []byte
++		remotePath string
++	}
++
++	var works []remoteScriptWork
++	for index, script := range scripts {
++		if script == nil {
++			return fmt.Errorf("remote command script %d is not readable", index+1)
++		}
++		payload, err := io.ReadAll(script)
++		if err != nil {
++			return fmt.Errorf("Failed to read script: %v", err)
++		}
++		remotePath := remoteBase
++		if strings.Contains(remotePath, "%RAND%") {
++			remotePath = strings.ReplaceAll(remotePath, "%RAND%", fmt.Sprintf("%d", index+1))
++		}
++		remotePath = strings.TrimSpace(remotePath)
++		if remotePath == "" {
++			return fmt.Errorf("remote command session returned an empty script path")
++		}
++		if strings.HasSuffix(remotePath, "/") || strings.HasSuffix(remotePath, "\\") {
++			return fmt.Errorf("remote command session script path must be a file")
++		}
++		works = append(works, remoteScriptWork{
++			index:      index + 1,
++			payload:    payload,
++			remotePath: remotePath,
++		})
++	}
++
++	for _, work := range works {
++		select {
++		case <-ctx.Done():
++			if err := ctx.Err(); err != nil {
++				return fmt.Errorf("remote command session interrupted: %v", err)
++			}
++			return fmt.Errorf("remote command session interrupted")
++		default:
++		}
++
++		log.Printf("[DEBUG] preparing remote command script %d at %s (timeout %s)", work.index, work.remotePath, timeout)
++
++		outR, outW := io.Pipe()
++		errR, errW := io.Pipe()
++		defer outW.Close()
++		defer errW.Close()
++
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(outR)
++		go func(r io.Reader) {
++			lr := linereader.New(r)
++			for line := range lr.Ch {
++				line = strings.TrimRight(line, "\r")
++				if line != "" {
++					o.Output(line)
++				}
++			}
++		}(errR)
++
++		if err := session.UploadScript(work.remotePath, bytes.NewReader(work.payload)); err != nil {
++			return fmt.Errorf("Failed to upload script: %v", err)
++		}
++
++		if err := session.Start(work.remotePath, outW, errW); err != nil {
++			return fmt.Errorf("Error starting script: %v", err)
++		}
++
++		if err := session.Wait(); err != nil {
++			return err
++		}
++
++		empty := bytes.NewReader([]byte(""))
++		if err := session.Upload(work.remotePath, empty); err != nil {
++			// This feature is best-effort.
++			log.Printf("[WARN] Failed to upload empty follow up script: %v", err)
++		}
++
++		log.Printf("[DEBUG] finished remote command script %d at %s", work.index, work.remotePath)
++	}
++
++	return nil
++}

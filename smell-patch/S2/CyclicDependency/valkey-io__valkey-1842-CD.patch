@@ -1,0 +1,190 @@
+diff --git a/src/acl.c b/src/acl.c
+index d01f2dc93..8ed971e0d 100644
+--- a/src/acl.c
++++ b/src/acl.c
+@@ -1524,6 +1524,20 @@ user *ACLGetUserByName(const char *name, size_t namelen) {
+     return myuser;
+ }
+ 
++/* Resolve the replacement user after networking/replication/pubsub have voted. */
++void ACLCompleteReloadClientLookup(aclReloadClientState *state) {
++    if (state->current_user == NULL) {
++        state->can_rebind = 0;
++        return;
++    }
++    user *looked_up = ACLGetUserByName(state->current_user->name, sdslen(state->current_user->name));
++    if (state->reloaded_user == NULL) state->reloaded_user = looked_up;
++    if (state->pubsub_subscribed && state->reloaded_user == NULL) {
++        /* Subscribers whose user disappeared are disconnected by the caller. */
++        return;
++    }
++}
++
+ /* =============================================================================
+  * ACL permission checks
+  * ==========================================================================*/
+@@ -2380,6 +2394,16 @@ static sds ACLLoadFromFile(const char *filename) {
+             user *original = c->user;
+             list *channels = NULL;
+             user *new_user = ACLGetUserByName(c->user->name, sdslen(c->user->name));
++            aclReloadClientState reload_state;
++            reload_state.c = c;
++            reload_state.current_user = original;
++            reload_state.reloaded_user = new_user;
++            reload_state.can_rebind = 1;
++            reload_state.is_primary_link = 0;
++            reload_state.pubsub_subscribed = 0;
++            prepareClientForAclReload(&reload_state);
++            new_user = reload_state.reloaded_user;
++            if (!reload_state.can_rebind) continue;
+             if (new_user && user_channels) {
+                 if (!raxFind(user_channels, (unsigned char *)(new_user->name), sdslen(new_user->name),
+                              (void **)&channels)) {
+@@ -2393,7 +2417,8 @@ static sds ACLLoadFromFile(const char *filename) {
+                 freeClient(c);
+                 continue;
+             }
+-            c->user = new_user;
++            reload_state.reloaded_user = new_user;
++            applyClientAclReload(&reload_state);
+         }
+ 
+         if (user_channels) raxFreeWithCallback(user_channels, listReleaseVoid);
+diff --git a/src/networking.c b/src/networking.c
+index a049936fa..e2b7fcd7f 100644
+--- a/src/networking.c
++++ b/src/networking.c
+@@ -144,6 +144,26 @@ int authRequired(client *c) {
+     return auth_required;
+ }
+ 
++/* Snapshot the session user and ask replication/pubsub to validate ACL reload. */
++void prepareClientForAclReload(aclReloadClientState *state) {
++    client *c = state->c;
++    if (state->current_user == NULL) state->current_user = c->user;
++    if (state->current_user == NULL) {
++        state->can_rebind = 0;
++    } else if (c->user != NULL && c->user != state->current_user) {
++        state->current_user = c->user;
++    }
++    replicationAnnotateAclReloadClient(state);
++}
++
++/* Apply the reloaded user after replication confirms this is not a primary link. */
++void applyClientAclReload(aclReloadClientState *state) {
++    replicationAckAclReloadClient(state);
++    if (state->can_rebind && state->reloaded_user != NULL) {
++        state->c->user = state->reloaded_user;
++    }
++}
++
+ static inline int isReplicaReadyForReplData(client *replica) {
+     return (replica->repl_data->repl_state == REPLICA_STATE_ONLINE || replica->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD) &&
+            !(replica->flag.close_asap);
+diff --git a/src/pubsub.c b/src/pubsub.c
+index be6c739e9..15b113f00 100644
+--- a/src/pubsub.c
++++ b/src/pubsub.c
+@@ -241,6 +241,17 @@ int clientTotalPubSubSubscriptionCount(client *c) {
+     return clientSubscriptionsCount(c) + clientShardSubscriptionsCount(c);
+ }
+ 
++/* Record whether this client has live subscriptions that still need an ACL user. */
++void pubsubAnnotateAclReloadClient(aclReloadClientState *state) {
++    client *c = state->c;
++    if (c->flag.pubsub && c->pubsub_data) {
++        state->pubsub_subscribed = clientTotalPubSubSubscriptionCount(c) > 0;
++    } else {
++        state->pubsub_subscribed = 0;
++    }
++    ACLCompleteReloadClientLookup(state);
++}
++
+ void markClientAsPubSub(client *c) {
+     if (!c->flag.pubsub) {
+         c->flag.pubsub = 1;
+diff --git a/src/replication.c b/src/replication.c
+index 981e1f410..f8798802f 100644
+--- a/src/replication.c
++++ b/src/replication.c
+@@ -2013,6 +2013,25 @@ void replicationCreatePrimaryClient(connection *conn, int dbid) {
+     replicationCreatePrimaryClientWithHandler(conn, dbid, readQueryFromClient);
+ }
+ 
++/* Primary-to-replica links are privileged and intentionally have no ACL user. */
++void replicationAnnotateAclReloadClient(aclReloadClientState *state) {
++    client *c = state->c;
++    if (c->flag.primary || c == server.primary) {
++        state->is_primary_link = 1;
++        if (c->user == NULL) state->can_rebind = 0;
++    } else {
++        state->is_primary_link = 0;
++    }
++    pubsubAnnotateAclReloadClient(state);
++}
++
++void replicationAckAclReloadClient(aclReloadClientState *state) {
++    if (state->is_primary_link) {
++        state->can_rebind = 0;
++        state->c->user = NULL;
++    }
++}
++
+ /* This function will try to re-enable the AOF file after the
+  * primary-replica synchronization: if it fails after multiple attempts
+  * the replica cannot be considered reliable and exists with an
+diff --git a/src/server.h b/src/server.h
+index 42856e4e5..badcca77b 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -2608,6 +2608,16 @@ void dictVanillaFree(void *val);
+ /* Indicates the error message is custom (e.g. from LUA). */
+ #define ERR_REPLY_FLAG_CUSTOM (1ULL << 1)
+ 
++/* Shared state used while rebinding connected clients to users loaded from an ACL file. */
++typedef struct aclReloadClientState {
++    client *c;
++    user *current_user;
++    user *reloaded_user;
++    int can_rebind;
++    int is_primary_link;
++    int pubsub_subscribed;
++} aclReloadClientState;
++
+ /* networking.c -- Networking and Client related operations */
+ 
+ /* Read flags for various read errors and states */
+@@ -2754,6 +2764,8 @@ void initSharedQueryBuf(void);
+ void freeSharedQueryBuf(void);
+ client *lookupClientByID(uint64_t id);
+ int authRequired(client *c);
++void prepareClientForAclReload(aclReloadClientState *state);
++void applyClientAclReload(aclReloadClientState *state);
+ void putClientInPendingWriteQueue(client *c);
+ client *createCachedResponseClient(int resp);
+ void deleteCachedResponseClient(client *recording_client);
+@@ -2953,6 +2965,8 @@ int sendCurrentOffsetToReplica(client *replica);
+ void addRdbReplicaToPsyncWait(client *replica);
+ void initClientReplicationData(client *c);
+ void freeClientReplicationData(client *c);
++void replicationAnnotateAclReloadClient(aclReloadClientState *state);
++void replicationAckAclReloadClient(aclReloadClientState *state);
+ 
+ /* Generic persistence functions */
+ void startLoadingFile(size_t size, char *filename, int rdbflags);
+@@ -3043,6 +3057,7 @@ int checkModuleAuthentication(client *c, robj *username, robj *password, robj **
+ void addAuthErrReply(client *c, robj *err);
+ unsigned long ACLGetCommandID(sds cmdname);
+ user *ACLGetUserByName(const char *name, size_t namelen);
++void ACLCompleteReloadClientLookup(aclReloadClientState *state);
+ int ACLUserCheckKeyPerm(user *u, const char *key, int keylen, int flags);
+ int ACLUserCheckChannelPerm(user *u, sds channel, int literal);
+ int ACLCheckAllUserCommandPerm(user *u, struct serverCommand *cmd, robj **argv, int argc, int *idxptr);
+@@ -3291,6 +3306,7 @@ int serverPubsubShardSubscriptionCount(void);
+ size_t pubsubMemOverhead(client *c);
+ void unmarkClientAsPubSub(client *c);
+ int pubsubTotalSubscriptions(void);
++void pubsubAnnotateAclReloadClient(aclReloadClientState *state);
+ dict *getClientPubSubChannels(client *c);
+ dict *getClientPubSubShardChannels(client *c);
+ void initClientPubSubData(client *c);
