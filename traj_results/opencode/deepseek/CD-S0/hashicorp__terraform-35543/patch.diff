@@ -1,0 +1,231 @@
+diff --git a/internal/terraform/context_validate.go b/internal/terraform/context_validate.go
+index 025e2ea827..2dba1cf39d 100644
+--- a/internal/terraform/context_validate.go
++++ b/internal/terraform/context_validate.go
+@@ -103,6 +103,7 @@ func (c *Context) Validate(config *configs.Config, opts *ValidateOpts) tfdiags.D
+ 		RootVariableValues:      varValues,
+ 		Operation:               walkValidate,
+ 		ExternalProviderConfigs: opts.ExternalProviders,
++		ImportTargets:           c.findImportTargets(config),
+ 	}).Build(addrs.RootModuleInstance)
+ 	diags = diags.Append(moreDiags)
+ 	if moreDiags.HasErrors() {
+diff --git a/internal/terraform/eval_import.go b/internal/terraform/eval_import.go
+index 2a5aa6f87d..21b183e972 100644
+--- a/internal/terraform/eval_import.go
++++ b/internal/terraform/eval_import.go
+@@ -85,6 +85,80 @@ func evaluateImportIdExpression(expr hcl.Expression, target addrs.AbsResourceIns
+ 	return importIdVal, diags
+ }
+ 
++// validateImportExpressions evaluates the expressions within the given import
++// targets during a validation walk. Unlike the plan-time import expansion, it
++// allows unknown values (such as input variables) and does not try to match
++// the resulting addresses against the expanded resource instances.
++func validateImportExpressions(ctx EvalContext, targets []*ImportTarget) tfdiags.Diagnostics {
++	var diags tfdiags.Diagnostics
++
++	if len(targets) == 0 {
++		return diags
++	}
++
++	// Import blocks only exist in the root module, and must be evaluated in
++	// that context.
++	ctx = evalContextForModuleInstance(ctx, addrs.RootModuleInstance)
++
++	for _, imp := range targets {
++		if imp.Config == nil {
++			// Legacy import targets have no configuration expressions to
++			// validate.
++			continue
++		}
++
++		if imp.Config.ForEach == nil {
++			traversal, hds := hcl.AbsTraversalForExpr(imp.Config.To)
++			diags = diags.Append(hds)
++			to, tds := addrs.ParseAbsResourceInstance(traversal)
++			diags = diags.Append(tds)
++			if diags.HasErrors() {
++				return diags
++			}
++
++			_, evalDiags := evaluateImportIdExpression(imp.Config.ID, to, ctx, EvalDataForNoInstanceKey, true)
++			diags = diags.Append(evalDiags)
++			if diags.HasErrors() {
++				return diags
++			}
++			continue
++		}
++
++		forEachData, known, forEachDiags := newForEachEvaluator(imp.Config.ForEach, ctx, true).ImportValues()
++		diags = diags.Append(forEachDiags)
++		if forEachDiags.HasErrors() {
++			return diags
++		}
++
++		if !known {
++			// The for_each expression isn't known yet, so we can only
++			// validate the shape of the target address.
++			_, evalDiags := evalImportUnknownToExpression(imp.Config.To)
++			diags = diags.Append(evalDiags)
++			if diags.HasErrors() {
++				return diags
++			}
++			continue
++		}
++
++		for _, keyData := range forEachData {
++			res, evalDiags := evalImportToExpression(imp.Config.To, keyData)
++			diags = diags.Append(evalDiags)
++			if diags.HasErrors() {
++				return diags
++			}
++
++			_, idDiags := evaluateImportIdExpression(imp.Config.ID, res, ctx, keyData, true)
++			diags = diags.Append(idDiags)
++			if diags.HasErrors() {
++				return diags
++			}
++		}
++	}
++
++	return diags
++}
++
+ func evalImportToExpression(expr hcl.Expression, keyData instances.RepetitionData) (addrs.AbsResourceInstance, tfdiags.Diagnostics) {
+ 	var res addrs.AbsResourceInstance
+ 	var diags tfdiags.Diagnostics
+diff --git a/internal/terraform/graph_builder_plan.go b/internal/terraform/graph_builder_plan.go
+index 62402b40f9..ddaabaa509 100644
+--- a/internal/terraform/graph_builder_plan.go
++++ b/internal/terraform/graph_builder_plan.go
+@@ -141,6 +141,8 @@ func (b *PlanGraphBuilder) Steps() []GraphTransformer {
+ 			// Resources are not added from the config on destroy.
+ 			skip: b.Operation == walkPlanDestroy,
+ 
++			validate: b.Operation == walkValidate,
++
+ 			importTargets: b.ImportTargets,
+ 
+ 			// We only want to generate config during a plan operation.
+diff --git a/internal/terraform/node_resource_validate.go b/internal/terraform/node_resource_validate.go
+index 2cb64ce5f0..87d9d28871 100644
+--- a/internal/terraform/node_resource_validate.go
++++ b/internal/terraform/node_resource_validate.go
+@@ -46,12 +46,12 @@ func (n *NodeValidatableResource) Path() addrs.ModuleInstance {
+ 
+ // GraphNodeEvalable
+ func (n *NodeValidatableResource) Execute(ctx EvalContext, op walkOperation) (diags tfdiags.Diagnostics) {
++	diags = diags.Append(validateImportExpressions(ctx, n.importTargets))
++
+ 	if n.Config == nil {
+ 		return diags
+ 	}
+ 
+-	_ = agreeImportResourceShape(n.Config, n.importTargets, addrs.NoKey)
+-
+ 	diags = diags.Append(n.validateResource(ctx))
+ 
+ 	diags = diags.Append(n.validateCheckRules(ctx, n.Config))
+diff --git a/internal/terraform/transform_config.go b/internal/terraform/transform_config.go
+index b09f63cb4f..c013ac2448 100644
+--- a/internal/terraform/transform_config.go
++++ b/internal/terraform/transform_config.go
+@@ -38,6 +38,10 @@ type ConfigTransformer struct {
+ 	// Do not apply this transformer.
+ 	skip bool
+ 
++	// validate is set when building the graph for a validate operation. In
++	// that case import blocks are validated but not expanded.
++	validate bool
++
+ 	// importTargets specifies a slice of addresses that will have state
+ 	// imported for them.
+ 	importTargets []*ImportTarget
+@@ -211,6 +215,35 @@ func (t *ConfigTransformer) transformSingle(g *Graph, config *configs.Config) er
+ 			}
+ 		}
+ 	}
++
++	if t.validate {
++		// During validation we want to evaluate the expressions within all
++		// import blocks, including those whose target resource is not present
++		// in the configuration and so is a candidate for config generation.
++		// Group the remaining targets by their target resource so that we
++		// evaluate each block in the context of a single resource node.
++		groupedImports := make(map[string][]*ImportTarget)
++		importAddrs := make(map[string]addrs.ConfigResource)
++		for _, i := range importTargets {
++			if i.Config == nil {
++				continue
++			}
++			key := i.Config.ToResource.String()
++			groupedImports[key] = append(groupedImports[key], i)
++			importAddrs[key] = i.Config.ToResource
++		}
++		for key, imports := range groupedImports {
++			abstract := &NodeAbstractResource{
++				Addr:          importAddrs[key],
++				importTargets: imports,
++			}
++			var node dag.Vertex = abstract
++			if f := t.Concrete; f != nil {
++				node = f(abstract)
++			}
++			g.Add(node)
++		}
++	}
+ 	return nil
+ }
+ 
+@@ -239,6 +272,50 @@ func (t *ConfigTransformer) validateImportTargets() error {
+ 			}
+ 		}
+ 
++		if t.validate {
++			// During validation we allow import blocks to target resources
++			// that are not yet present in the configuration, because they
++			// might be added by config generation during a subsequent plan.
++			// We only report an error when config generation cannot possibly
++			// produce a matching target.
++			if i.Config == nil {
++				// Legacy import targets are not part of configuration
++				// validation.
++				continue
++			}
++
++			if i.Config.ForEach != nil {
++				diags = diags.Append(&hcl.Diagnostic{
++					Severity: hcl.DiagError,
++					Summary:  "Use of import for_each in an invalid context",
++					Detail:   fmt.Sprintf("The import target %s does not have a corresponding resource configuration in the module, so the for_each argument cannot be used to expand it. Add a resource configuration for the target before using for_each in the import block.", i.Config.ToResource),
++					Subject:  i.Config.ForEach.Range().Ptr(),
++				})
++				continue
++			}
++
++			if toResource.Module.IsRoot() {
++				var toDiags tfdiags.Diagnostics
++				traversal, hd := hcl.AbsTraversalForExpr(i.Config.To)
++				toDiags = toDiags.Append(hd)
++				to, td := addrs.ParseAbsResourceInstance(traversal)
++				toDiags = toDiags.Append(td)
++				if !toDiags.HasErrors() && to.Resource.Key == addrs.NoKey {
++					// This target can potentially be generated during a plan,
++					// so validation succeeds for now.
++					continue
++				}
++			}
++
++			diags = diags.Append(&hcl.Diagnostic{
++				Severity: hcl.DiagError,
++				Summary:  "Configuration for import target does not exist",
++				Detail:   fmt.Sprintf("The configuration for the given import target %s does not exist. All target instances must have an associated configuration to be imported.", i.Config.ToResource),
++				Subject:  i.Config.To.Range().Ptr(),
++			})
++			continue
++		}
++
+ 		if toResource.Module.IsRoot() {
+ 			var toDiags tfdiags.Diagnostics
+ 			traversal, hd := hcl.AbsTraversalForExpr(i.Config.To)

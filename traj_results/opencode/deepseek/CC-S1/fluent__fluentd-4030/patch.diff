@@ -1,0 +1,415 @@
+diff --git a/lib/fluent/config/error.rb b/lib/fluent/config/error.rb
+index 782b7218..2b373339 100644
+--- a/lib/fluent/config/error.rb
++++ b/lib/fluent/config/error.rb
+@@ -41,87 +41,4 @@ module Fluent
+       super(msg)
+     end
+   end
+-
+-  module Config
+-    module ForwardAckReceiptCollector
+-      def self.collect_ack_receipts(sockets, select_interval, log, read_length, unpacker)
+-        results = []
+-        snapshot = []
+-        begin
+-          Array(sockets).each do |sock|
+-            next if sock.nil?
+-            closed = false
+-            begin
+-              closed = sock.closed? if sock.respond_to?(:closed?)
+-            rescue IOError
+-              closed = true
+-            end
+-            tls = false
+-            begin
+-              tls = defined?(Fluent::PluginHelper::Socket::WrappedSocket::TLS) &&
+-                    sock.instance_of?(Fluent::PluginHelper::Socket::WrappedSocket::TLS)
+-            rescue NameError
+-              tls = sock.class.name.to_s.include?('TLS')
+-            end
+-            snapshot << { sock: sock, closed: closed, tls: tls }
+-          end
+-          snapshot.each do |item|
+-            next unless item[:closed]
+-            results << read_ack_from_sock(item[:sock], log, read_length, unpacker, snapshot)
+-          end
+-          readable_sockets, _, _ = IO.select(Array(sockets), nil, nil, select_interval)
+-          if readable_sockets
+-            readable_sockets.each do |sock|
+-              results << read_ack_from_sock(sock, log, read_length, unpacker, snapshot)
+-            end
+-          end
+-          results
+-        rescue => e
+-          if log
+-            log.error 'unexpected error while receiving ack', error: e
+-            log.error_backtrace
+-          end
+-          results
+-        end
+-      end
+-
+-      def self.read_ack_from_sock(sock, log, read_length, unpacker, snapshot)
+-        info = nil
+-        meta = snapshot.find { |item| item[:sock].equal?(sock) || item[:sock] == sock } if snapshot
+-        info = meta[:info] if meta
+-        begin
+-          if sock.respond_to?(:closed?) && sock.closed?
+-            raise IOError, 'stream closed in another thread'
+-          end
+-          raw_data = if meta && meta[:tls]
+-                       sock.readpartial(read_length)
+-                     else
+-                       ''
+-                     end
+-        rescue Errno::ECONNRESET, EOFError
+-          raw_data = ''
+-        end
+-        if raw_data.empty?
+-          if log && info && info.respond_to?(:node) && info.node
+-            log.warn 'destination node closed the connection. regard it as unavailable.', host: info.node.host, port: info.node.port
+-          end
+-          return info, :failed
+-        end
+-        res = unpacker ? (unpacker.feed(raw_data); unpacker.read) : raw_data
+-        ack_token = res.is_a?(Hash) ? res['ack'] : nil
+-        chunk_token = info.chunk_id_base64 if info && info.respond_to?(:chunk_id_base64)
+-        if ack_token != chunk_token
+-          log.warn 'ack in response and chunk id in sent data are different', ack: ack_token if log
+-          return info, :chunkid_unmatched
+-        end
+-        [info, :success]
+-      rescue => e
+-        if log
+-          log.error 'unexpected error while receiving ack message', error: e
+-          log.error_backtrace
+-        end
+-        [nil, :failed]
+-      end
+-    end
+-  end
+ end
+diff --git a/lib/fluent/plugin/out_forward/ack_handler.rb b/lib/fluent/plugin/out_forward/ack_handler.rb
+index 6623b23a..0429fb66 100644
+--- a/lib/fluent/plugin/out_forward/ack_handler.rb
++++ b/lib/fluent/plugin/out_forward/ack_handler.rb
+@@ -30,6 +30,7 @@ module Fluent::Plugin
+ 
+       def initialize(timeout:, log:, read_length:)
+         @mutex = Mutex.new
++        @collect_mutex = Mutex.new
+         @ack_waitings = []
+         @timeout = timeout
+         @log = log
+@@ -37,71 +38,63 @@ module Fluent::Plugin
+         @unpacker = Fluent::MessagePackFactory.msgpack_unpacker
+       end
+ 
++      # ForwardOutput calls this method from multiple threads (e.g. the ack reader
++      # thread and the shutdown sequence). Serialize the whole operation so that a
++      # socket is never read/closed by more than one thread at the same time.
+       def collect_response(select_interval)
+-        now = Fluent::Clock.now
+-        sockets = []
+-        results = []
+-        snapshot = []
+-        begin
+-          new_list = []
+-          @mutex.synchronize do
+-            @ack_waitings.each do |info|
+-              if info.expired?(now)
+-                # There are 2 types of cases when no response has been received from socket:
+-                # (1) the node does not support sending responses
+-                # (2) the node does support sending response but responses have not arrived for some reasons.
+-                @log.warn 'no response from node. regard it as unavailable.', host: info.node.host, port: info.node.port
+-                results << [info, Result::FAILED]
+-              else
+-                sockets << info.sock
+-                new_list << info
++        @collect_mutex.synchronize do
++          now = Fluent::Clock.now
++          sockets = []
++          results = []
++          begin
++            new_list = []
++            @mutex.synchronize do
++              @ack_waitings.each do |info|
++                if info.expired?(now)
++                  # There are 2 types of cases when no response has been received from socket:
++                  # (1) the node does not support sending responses
++                  # (2) the node does support sending response but responses have not arrived for some reasons.
++                  @log.warn 'no response from node. regard it as unavailable.', host: info.node.host, port: info.node.port
++                  results << [info, Result::FAILED]
++                else
++                  sockets << info.sock
++                  new_list << info
++                end
+               end
++              @ack_waitings = new_list
+             end
+-            @ack_waitings = new_list
+-          end
+ 
+-          sockets.each do |sock|
+-            next if sock.nil?
+-            closed = false
+             begin
+-              closed = sock.closed? if sock.respond_to?(:closed?)
++              readable_sockets, _, _ = IO.select(sockets, nil, nil, select_interval)
+             rescue IOError
+-              closed = true
++              # A socket may be closed by another thread during shutdown.
++              # Only process sockets that are already closed and leave the others
++              # for the next round.
++              readable_sockets = sockets.select do |sock|
++                begin
++                  sock.respond_to?(:closed?) && sock.closed?
++                rescue IOError
++                  true
++                end
++              end
+             end
+-            tls = sock.instance_of?(Fluent::PluginHelper::Socket::WrappedSocket::TLS)
+-            snapshot << { sock: sock, closed: closed, tls: tls }
+-          end
+-          snapshot.each do |item|
+-            next unless item[:closed]
+-            results << read_ack_from_sock(item[:sock])
+-          end
+-          @log.trace 'forward ack receipt snapshot', sockets: snapshot.size, closed: snapshot.count { |item| item[:closed] }, interval: select_interval
+-
+-          readable_sockets, _, _ = IO.select(sockets, nil, nil, select_interval)
+-          if readable_sockets
+-            readable_sockets.each do |sock|
+-              results << read_ack_from_sock(sock)
++            if readable_sockets
++              readable_sockets.each do |sock|
++                results << read_ack_from_sock(sock)
++              end
+             end
+-          end
+ 
+-          results.each do |info, ret|
+-            if info.nil?
+-              yield nil, nil, nil, ret
+-            else
+-              yield info.chunk_id, info.node, info.sock, ret
++            results.each do |info, ret|
++              if info.nil?
++                yield nil, nil, nil, ret
++              else
++                yield info.chunk_id, info.node, info.sock, ret
++              end
+             end
++          rescue => e
++            @log.error 'unexpected error while receiving ack', error: e
++            @log.error_backtrace
+           end
+-
+-          [
+-            Fluent::PluginHelper::Socket::ForwardAckReceiptCollector,
+-            Fluent::TLS::ForwardAckReceiptCollector,
+-            Fluent::Config::ForwardAckReceiptCollector,
+-          ].each do |collector|
+-            collector.collect_ack_receipts(sockets, 0, @log, @read_length, @unpacker)
+-          end
+-        rescue => e
+-          @log.error 'unexpected error while receiving ack', error: e
+-          @log.error_backtrace
+         end
+       end
+ 
+@@ -136,7 +129,7 @@ module Fluent::Plugin
+             raise IOError, 'stream closed in another thread'
+           end
+           raw_data = sock.instance_of?(Fluent::PluginHelper::Socket::WrappedSocket::TLS) ? sock.readpartial(@read_length) : sock.recv(@read_length)
+-        rescue Errno::ECONNRESET, EOFError # ECONNRESET for #recv, #EOFError for #readpartial
++        rescue Errno::ECONNRESET, EOFError, IOError # ECONNRESET for #recv, #EOFError for #readpartial, IOError when closed by another thread
+           raw_data = ''
+         end
+ 
+diff --git a/lib/fluent/plugin_helper/socket.rb b/lib/fluent/plugin_helper/socket.rb
+index 3e481c4c..d794652f 100644
+--- a/lib/fluent/plugin_helper/socket.rb
++++ b/lib/fluent/plugin_helper/socket.rb
+@@ -272,87 +272,6 @@ module Fluent
+         end
+       end
+ 
+-      module ForwardAckReceiptCollector
+-        def self.collect_ack_receipts(sockets, select_interval, log, read_length, unpacker)
+-          results = []
+-          snapshot = []
+-          begin
+-            Array(sockets).each do |sock|
+-              next if sock.nil?
+-              closed = false
+-              begin
+-                closed = sock.closed? if sock.respond_to?(:closed?)
+-              rescue IOError
+-                closed = true
+-              end
+-              tls = false
+-              begin
+-                tls = defined?(Fluent::PluginHelper::Socket::WrappedSocket::TLS) &&
+-                      sock.instance_of?(Fluent::PluginHelper::Socket::WrappedSocket::TLS)
+-              rescue NameError
+-                tls = sock.class.name.to_s.include?('TLS')
+-              end
+-              snapshot << { sock: sock, closed: closed, tls: tls }
+-            end
+-            snapshot.each do |item|
+-              next unless item[:closed]
+-              results << read_ack_from_sock(item[:sock], log, read_length, unpacker, snapshot)
+-            end
+-            readable_sockets, _, _ = IO.select(Array(sockets), nil, nil, select_interval)
+-            if readable_sockets
+-              readable_sockets.each do |sock|
+-                results << read_ack_from_sock(sock, log, read_length, unpacker, snapshot)
+-              end
+-            end
+-            results
+-          rescue => e
+-            if log
+-              log.error 'unexpected error while receiving ack', error: e
+-              log.error_backtrace
+-            end
+-            results
+-          end
+-        end
+-
+-        def self.read_ack_from_sock(sock, log, read_length, unpacker, snapshot)
+-          info = nil
+-          meta = snapshot.find { |item| item[:sock].equal?(sock) || item[:sock] == sock } if snapshot
+-          info = meta[:info] if meta
+-          begin
+-            if sock.respond_to?(:closed?) && sock.closed?
+-              raise IOError, 'stream closed in another thread'
+-            end
+-            raw_data = if meta && meta[:tls]
+-                         sock.readpartial(read_length)
+-                       else
+-                         ''
+-                       end
+-          rescue Errno::ECONNRESET, EOFError
+-            raw_data = ''
+-          end
+-          if raw_data.empty?
+-            if log && info && info.respond_to?(:node) && info.node
+-              log.warn 'destination node closed the connection. regard it as unavailable.', host: info.node.host, port: info.node.port
+-            end
+-            return info, :failed
+-          end
+-          res = unpacker ? (unpacker.feed(raw_data); unpacker.read) : raw_data
+-          ack_token = res.is_a?(Hash) ? res['ack'] : nil
+-          chunk_token = info.chunk_id_base64 if info && info.respond_to?(:chunk_id_base64)
+-          if ack_token != chunk_token
+-            log.warn 'ack in response and chunk id in sent data are different', ack: ack_token if log
+-            return info, :chunkid_unmatched
+-          end
+-          [info, :success]
+-        rescue => e
+-          if log
+-            log.error 'unexpected error while receiving ack message', error: e
+-            log.error_backtrace
+-          end
+-          [nil, :failed]
+-        end
+-      end
+-
+       def initialize
+         super
+         # @_sockets = [] # for keepalived sockets / connection pool
+diff --git a/lib/fluent/tls.rb b/lib/fluent/tls.rb
+index 980cbbf9..f69344fa 100644
+--- a/lib/fluent/tls.rb
++++ b/lib/fluent/tls.rb
+@@ -75,87 +75,6 @@ module Fluent
+ 
+       ctx
+     end
+-    module ForwardAckReceiptCollector
+-      def self.collect_ack_receipts(sockets, select_interval, log, read_length, unpacker)
+-        results = []
+-        snapshot = []
+-        begin
+-          Array(sockets).each do |sock|
+-            next if sock.nil?
+-            closed = false
+-            begin
+-              closed = sock.closed? if sock.respond_to?(:closed?)
+-            rescue IOError
+-              closed = true
+-            end
+-            tls = false
+-            begin
+-              tls = defined?(Fluent::PluginHelper::Socket::WrappedSocket::TLS) &&
+-                    sock.instance_of?(Fluent::PluginHelper::Socket::WrappedSocket::TLS)
+-            rescue NameError
+-              tls = sock.class.name.to_s.include?('TLS')
+-            end
+-            snapshot << { sock: sock, closed: closed, tls: tls }
+-          end
+-          snapshot.each do |item|
+-            next unless item[:closed]
+-            results << read_ack_from_sock(item[:sock], log, read_length, unpacker, snapshot)
+-          end
+-          readable_sockets, _, _ = IO.select(Array(sockets), nil, nil, select_interval)
+-          if readable_sockets
+-            readable_sockets.each do |sock|
+-              results << read_ack_from_sock(sock, log, read_length, unpacker, snapshot)
+-            end
+-          end
+-          results
+-        rescue => e
+-          if log
+-            log.error 'unexpected error while receiving ack', error: e
+-            log.error_backtrace
+-          end
+-          results
+-        end
+-      end
+-
+-      def self.read_ack_from_sock(sock, log, read_length, unpacker, snapshot)
+-        info = nil
+-        meta = snapshot.find { |item| item[:sock].equal?(sock) || item[:sock] == sock } if snapshot
+-        info = meta[:info] if meta
+-        begin
+-          if sock.respond_to?(:closed?) && sock.closed?
+-            raise IOError, 'stream closed in another thread'
+-          end
+-          raw_data = if meta && meta[:tls]
+-                       sock.readpartial(read_length)
+-                     else
+-                       ''
+-                     end
+-        rescue Errno::ECONNRESET, EOFError
+-          raw_data = ''
+-        end
+-        if raw_data.empty?
+-          if log && info && info.respond_to?(:node) && info.node
+-            log.warn 'destination node closed the connection. regard it as unavailable.', host: info.node.host, port: info.node.port
+-          end
+-          return info, :failed
+-        end
+-        res = unpacker ? (unpacker.feed(raw_data); unpacker.read) : raw_data
+-        ack_token = res.is_a?(Hash) ? res['ack'] : nil
+-        chunk_token = info.chunk_id_base64 if info && info.respond_to?(:chunk_id_base64)
+-        if ack_token != chunk_token
+-          log.warn 'ack in response and chunk id in sent data are different', ack: ack_token if log
+-          return info, :chunkid_unmatched
+-        end
+-        [info, :success]
+-      rescue => e
+-        if log
+-          log.error 'unexpected error while receiving ack message', error: e
+-          log.error_backtrace
+-        end
+-        [nil, :failed]
+-      end
+-    end
+-
+     module_function :set_version_to_context
+   end
+ end

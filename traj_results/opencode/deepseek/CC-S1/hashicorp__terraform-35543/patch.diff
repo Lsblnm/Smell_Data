@@ -1,0 +1,251 @@
+diff --git a/internal/terraform/context_validate.go b/internal/terraform/context_validate.go
+index 025e2ea827..2dba1cf39d 100644
+--- a/internal/terraform/context_validate.go
++++ b/internal/terraform/context_validate.go
+@@ -103,6 +103,7 @@ func (c *Context) Validate(config *configs.Config, opts *ValidateOpts) tfdiags.D
+ 		RootVariableValues:      varValues,
+ 		Operation:               walkValidate,
+ 		ExternalProviderConfigs: opts.ExternalProviders,
++		ImportTargets:           c.findImportTargets(config),
+ 	}).Build(addrs.RootModuleInstance)
+ 	diags = diags.Append(moreDiags)
+ 	if moreDiags.HasErrors() {
+diff --git a/internal/terraform/graph_builder_plan.go b/internal/terraform/graph_builder_plan.go
+index 62402b40f9..641a6e847a 100644
+--- a/internal/terraform/graph_builder_plan.go
++++ b/internal/terraform/graph_builder_plan.go
+@@ -145,6 +145,17 @@ func (b *PlanGraphBuilder) Steps() []GraphTransformer {
+ 
+ 			// We only want to generate config during a plan operation.
+ 			generateConfigPathForImportTargets: b.GenerateConfigPath,
++
++			// During validation we allow import blocks which could have
++			// configuration generated for them, so that a configuration can
++			// be validated before running plan with -generate-config-out.
++			validateOnly: b.Operation == walkValidate,
++		},
++
++		// Add nodes to validate import blocks during the validate walk.
++		&ImportValidationTransformer{
++			Config: b.Config,
++			skip:   b.Operation != walkValidate,
+ 		},
+ 
+ 		// Add dynamic values
+diff --git a/internal/terraform/node_import_validate.go b/internal/terraform/node_import_validate.go
+new file mode 100644
+index 0000000000..98bb22acba
+--- /dev/null
++++ b/internal/terraform/node_import_validate.go
+@@ -0,0 +1,182 @@
++// Copyright (c) HashiCorp, Inc.
++// SPDX-License-Identifier: BUSL-1.1
++
++package terraform
++
++import (
++	"fmt"
++
++	"github.com/hashicorp/hcl/v2"
++	"github.com/zclconf/go-cty/cty"
++
++	"github.com/hashicorp/terraform/internal/addrs"
++	"github.com/hashicorp/terraform/internal/configs"
++	"github.com/hashicorp/terraform/internal/instances"
++	"github.com/hashicorp/terraform/internal/lang/langrefs"
++	"github.com/hashicorp/terraform/internal/tfdiags"
++)
++
++// ImportValidationTransformer adds nodes to the validate graph for each
++// import block in the root module.
++type ImportValidationTransformer struct {
++	Config *configs.Config
++	skip   bool
++}
++
++func (t *ImportValidationTransformer) Transform(g *Graph) error {
++	if t.skip || t.Config == nil {
++		return nil
++	}
++
++	for _, imp := range t.Config.Module.Import {
++		g.Add(&nodeValidateImport{
++			Config: imp,
++			Root:   t.Config,
++		})
++	}
++
++	return nil
++}
++
++// nodeValidateImport validates a single import block during the validate walk.
++type nodeValidateImport struct {
++	Config *configs.Import
++	Root   *configs.Config
++}
++
++var (
++	_ GraphNodeModuleInstance = (*nodeValidateImport)(nil)
++	_ GraphNodeExecutable     = (*nodeValidateImport)(nil)
++	_ GraphNodeReferencer     = (*nodeValidateImport)(nil)
++)
++
++func (n *nodeValidateImport) Name() string {
++	if n.Config == nil {
++		return "import (invalid)"
++	}
++	return fmt.Sprintf("import %s", n.Config.ToResource)
++}
++
++func (n *nodeValidateImport) Path() addrs.ModuleInstance {
++	return addrs.RootModuleInstance
++}
++
++func (n *nodeValidateImport) ModulePath() addrs.Module {
++	return addrs.RootModule
++}
++
++func (n *nodeValidateImport) References() []*addrs.Reference {
++	if n.Config == nil {
++		return nil
++	}
++
++	var refs []*addrs.Reference
++
++	idRefs, _ := langrefs.ReferencesInExpr(addrs.ParseRef, n.Config.ID)
++	refs = append(refs, idRefs...)
++
++	forEachRefs, _ := langrefs.ReferencesInExpr(addrs.ParseRef, n.Config.ForEach)
++	refs = append(refs, forEachRefs...)
++
++	return refs
++}
++
++func (n *nodeValidateImport) Execute(ctx EvalContext, op walkOperation) tfdiags.Diagnostics {
++	var diags tfdiags.Diagnostics
++
++	if n.Config == nil || n.Config.To == nil {
++		return diags
++	}
++
++	imp := n.Config
++
++	if !n.targetExists() {
++		if imp.ForEach != nil {
++			diags = diags.Append(&hcl.Diagnostic{
++				Severity: hcl.DiagError,
++				Summary:  "Use of import for_each in an invalid context",
++				Detail:   fmt.Sprintf("The import block targeting %s uses for_each, but the target resource does not exist in the configuration. Import blocks using for_each cannot generate configuration.", imp.ToResource),
++				Subject:  imp.ForEach.Range().Ptr(),
++			})
++			return diags
++		}
++
++		if !imp.ToResource.Module.IsRoot() || !importTargetCanGenerate(imp.To) {
++			diags = diags.Append(&hcl.Diagnostic{
++				Severity: hcl.DiagError,
++				Summary:  "Configuration for import target does not exist",
++				Detail:   fmt.Sprintf("The configuration for the given import target %s does not exist. All target instances must have an associated configuration to be imported.", imp.ToResource),
++				Subject:  imp.To.Range().Ptr(),
++			})
++			return diags
++		}
++	}
++
++	ctx = evalContextForModuleInstance(ctx, addrs.RootModuleInstance)
++	target := imp.ToResource.Resource.Absolute(imp.ToResource.Module.UnkeyedInstanceShim()).Instance(addrs.NoKey)
++
++	var keyDataSet []instances.RepetitionData
++	if imp.ForEach != nil {
++		keys, known, forEachDiags := newForEachEvaluator(imp.ForEach, ctx, true).ImportValues()
++		diags = diags.Append(forEachDiags)
++		if forEachDiags.HasErrors() {
++			return diags
++		}
++
++		if known {
++			keyDataSet = keys
++		} else {
++			// We can't determine the keys yet, but we can still check that the
++			// id expression is valid.
++			keyDataSet = []instances.RepetitionData{
++				{
++					EachKey:   cty.UnknownVal(cty.String),
++					EachValue: cty.DynamicVal,
++				},
++			}
++		}
++	} else {
++		keyDataSet = []instances.RepetitionData{EvalDataForNoInstanceKey}
++	}
++
++	for _, keyData := range keyDataSet {
++		_, importDiags := evaluateImportIdExpression(imp.ID, target, ctx, keyData, true)
++		diags = diags.Append(importDiags)
++	}
++
++	return diags
++}
++
++func (n *nodeValidateImport) targetExists() bool {
++	if n.Root == nil || n.Config == nil {
++		return false
++	}
++
++	moduleCfg := n.Root.Descendent(n.Config.ToResource.Module)
++	if moduleCfg == nil {
++		return false
++	}
++
++	return moduleCfg.Module.ResourceByAddr(n.Config.ToResource.Resource) != nil
++}
++
++// importTargetCanGenerate reports whether Terraform could generate
++// configuration for the given import target. Only single resource instances
++// without keys can be generated.
++func importTargetCanGenerate(expr hcl.Expression) bool {
++	if expr == nil {
++		return false
++	}
++
++	traversal, hd := hcl.AbsTraversalForExpr(expr)
++	if hd.HasErrors() {
++		return false
++	}
++
++	addr, addrDiags := addrs.ParseAbsResourceInstance(traversal)
++	if addrDiags.HasErrors() {
++		return false
++	}
++
++	return addr.Resource.Key == addrs.NoKey
++}
+diff --git a/internal/terraform/transform_config.go b/internal/terraform/transform_config.go
+index b09f63cb4f..0d4796dc3f 100644
+--- a/internal/terraform/transform_config.go
++++ b/internal/terraform/transform_config.go
+@@ -50,6 +50,11 @@ type ConfigTransformer struct {
+ 	// try to delete the imported resource unless the config is updated
+ 	// manually.
+ 	generateConfigPathForImportTargets string
++
++	// validateOnly indicates that this transformer is being used for the
++	// validate walk, where import targets without a matching resource are
++	// allowed if their configuration could be generated during a later plan.
++	validateOnly bool
+ }
+ 
+ func (t *ConfigTransformer) Transform(g *Graph) error {
+@@ -221,6 +226,12 @@ func (t *ConfigTransformer) transformSingle(g *Graph, config *configs.Config) er
+ func (t *ConfigTransformer) validateImportTargets() error {
+ 	var diags tfdiags.Diagnostics
+ 
++	if t.validateOnly {
++		// Import target validation is handled by the dedicated import
++		// validation nodes during the validate walk.
++		return nil
++	}
++
+ 	for _, i := range t.importTargets {
+ 		var toResource addrs.ConfigResource
+ 		switch {

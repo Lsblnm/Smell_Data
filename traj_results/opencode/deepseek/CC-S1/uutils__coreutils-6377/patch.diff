@@ -1,0 +1,176 @@
+diff --git a/src/uu/env/src/env.rs b/src/uu/env/src/env.rs
+index 8e77898df..4e2e836cb 100644
+--- a/src/uu/env/src/env.rs
++++ b/src/uu/env/src/env.rs
+@@ -40,6 +40,11 @@ const AFTER_HELP: &str = help_section!("after help", "env.md");
+ 
+ const ERROR_MSG_S_SHEBANG: &str = "use -[v]S to pass options in shebang lines";
+ 
++// Sentinel used by clap when `--ignore-signal` is given without a value. An
++// empty value (`--ignore-signal=`) must remain distinct from no value at all:
++// the former ignores no signals, while the latter ignores all of them.
++const IGNORE_ALL_SIGNALS: &str = "__UU_ENV_IGNORE_ALL_SIGNALS__";
++
+ struct Options<'a> {
+     ignore_env: bool,
+     line_ending: LineEnding,
+@@ -49,6 +54,7 @@ struct Options<'a> {
+     sets: Vec<(Cow<'a, OsStr>, Cow<'a, OsStr>)>,
+     program: Vec<&'a OsStr>,
+     argv0: Option<&'a OsStr>,
++    ignore_signals: Vec<&'a OsStr>,
+ }
+ 
+ // print name=value env pairs on screen
+@@ -196,6 +202,17 @@ pub fn uu_app() -> Command {
+                 .help("Override the zeroth argument passed to the command being executed. \
+                        Without this option a default value of `command` is used.")
+         )
++        .arg(
++            Arg::new("ignore-signal")
++                .long("ignore-signal")
++                .value_name("SIG")
++                .action(ArgAction::Append)
++                .num_args(0..=1)
++                .require_equals(true)
++                .default_missing_value(IGNORE_ALL_SIGNALS)
++                .value_parser(ValueParser::os_string())
++                .help("set handling of SIG signal(s) to do nothing")
++        )
+         .arg(
+             Arg::new("vars")
+                 .action(ArgAction::Append)
+@@ -367,6 +384,8 @@ impl EnvAppData {
+ 
+         apply_specified_env_vars(&opts);
+ 
++        apply_ignore_signals(&opts.ignore_signals)?;
++
+         let set_pairs: Vec<(&OsStr, &OsStr)> = opts
+             .sets
+             .iter()
+@@ -442,6 +461,27 @@ impl EnvAppData {
+             }
+         }
+ 
++        #[cfg(unix)]
++        {
++            let ignored_signals = ignore_signal_values(&opts.ignore_signals)?;
++            if !ignored_signals.is_empty() {
++                // The child re-applies the ignored signals right before exec.
++                // This also covers signals, such as SIGPIPE, that the Rust
++                // standard library resets while setting up the child process.
++                unsafe {
++                    cmd.pre_exec(move || {
++                        for &sig_value in &ignored_signals {
++                            let sig = Signal::try_from(sig_value as i32)
++                                .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
++                            signal(sig, SigHandler::SigIgn)
++                                .map_err(|e| io::Error::from_raw_os_error(e as i32))?;
++                        }
++                        Ok(())
++                    });
++                }
++            }
++        }
++
+         match cmd.status() {
+             Ok(exit) if !exit.success() => {
+                 #[cfg(unix)]
+@@ -510,6 +550,10 @@ fn make_options(matches: &clap::ArgMatches) -> UResult<Options<'_>> {
+         None => Vec::with_capacity(0),
+     };
+     let argv0 = matches.get_one::<OsString>("argv0").map(|s| s.as_os_str());
++    let ignore_signals = match matches.get_many::<OsString>("ignore-signal") {
++        Some(v) => v.map(|s| s.as_os_str()).collect(),
++        None => Vec::with_capacity(0),
++    };
+ 
+     let mut opts = Options {
+         ignore_env,
+@@ -520,6 +564,7 @@ fn make_options(matches: &clap::ArgMatches) -> UResult<Options<'_>> {
+         sets: vec![],
+         program: vec![],
+         argv0,
++        ignore_signals,
+     };
+ 
+     let mut begin_prog_opts = false;
+@@ -621,6 +666,77 @@ fn apply_specified_env_vars(opts: &Options<'_>) {
+ }
+ 
+ 
++#[cfg(unix)]
++fn signal_value_from_name(name: &str) -> Option<usize> {
++    if let Ok(value) = name.parse::<usize>() {
++        return uucore::signals::is_signal(value).then_some(value);
++    }
++
++    let name = name.to_ascii_uppercase();
++    let name = name.strip_prefix("SIG").unwrap_or(&name);
++    uucore::signals::ALL_SIGNALS
++        .iter()
++        .position(|signal| *signal == name)
++}
++
++#[cfg(unix)]
++fn ignore_signal_values(raw_signals: &[&OsStr]) -> UResult<Vec<usize>> {
++    let mut signals: Vec<usize> = Vec::new();
++
++    for raw_signal in raw_signals {
++        let text = raw_signal.to_string_lossy();
++
++        if text == IGNORE_ALL_SIGNALS {
++            for (value, name) in uucore::signals::ALL_SIGNALS.iter().enumerate() {
++                if value != 0 && *name != "KILL" && *name != "STOP" && !signals.contains(&value) {
++                    signals.push(value);
++                }
++            }
++            continue;
++        }
++
++        for name in text.split(',') {
++            let name = name.trim();
++            if name.is_empty() {
++                continue;
++            }
++
++            match signal_value_from_name(name) {
++                Some(0) | None => {
++                    return Err(USimpleError::new(
++                        125,
++                        format!("{}: invalid signal", name.quote()),
++                    ));
++                }
++                Some(value) if !signals.contains(&value) => signals.push(value),
++                Some(_) => {}
++            }
++        }
++    }
++
++    Ok(signals)
++}
++
++#[cfg(not(unix))]
++fn ignore_signal_values(_raw_signals: &[&OsStr]) -> UResult<Vec<usize>> {
++    Ok(Vec::new())
++}
++
++#[cfg(unix)]
++fn apply_ignore_signals(raw_signals: &[&OsStr]) -> UResult<()> {
++    let signals = ignore_signal_values(raw_signals)?;
++    // Ignoring SIGCHLD in the parent would make it impossible to wait for the
++    // child, so only apply that one in the child (see `run_program`).
++    let sigchld = Signal::SIGCHLD as i32 as usize;
++    let signals: Vec<usize> = signals.into_iter().filter(|&sig| sig != sigchld).collect();
++    apply_agreed_signal_policy(&signals)
++}
++
++#[cfg(not(unix))]
++fn apply_ignore_signals(_raw_signals: &[&OsStr]) -> UResult<()> {
++    Ok(())
++}
++
+ #[cfg(unix)]
+ fn apply_agreed_signal_policy(agreed: &[usize]) -> UResult<()> {
+     for &sig_value in agreed {

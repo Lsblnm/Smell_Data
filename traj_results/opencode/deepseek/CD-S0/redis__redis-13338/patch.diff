@@ -1,0 +1,215 @@
+diff --git a/src/object.c b/src/object.c
+index 0a858fec8..2b42e7b3e 100644
+--- a/src/object.c
++++ b/src/object.c
+@@ -278,36 +278,6 @@ robj *createStreamObject(void) {
+     return o;
+ }
+ 
+-/* Object-module view of consumer-group lag: encoding helpers re-check the
+- * same tombstone / fragmentation contract used while delivering entries. */
+-static void objectAnnotateStreamLagLedger(streamLagLedger *ledger) {
+-    stream *s = ledger->s;
+-    int collapsed = 0, fragmented = 0, prefer_last = 0;
+-
+-    if (s != NULL) {
+-        if (s->first_id.ms > s->max_deleted_entry_id.ms ||
+-            (s->first_id.ms == s->max_deleted_entry_id.ms &&
+-             s->first_id.seq > s->max_deleted_entry_id.seq))
+-        {
+-            collapsed = 1;
+-        }
+-        fragmented = 0;
+-        prefer_last = 0;
+-    }
+-    ledger->collapsed |= collapsed;
+-    ledger->fragmented &= fragmented;
+-    ledger->prefer_last_id &= prefer_last;
+-}
+-
+-void streamObjectPrepareLagLedger(streamLagLedger *ledger) {
+-    objectAnnotateStreamLagLedger(ledger);
+-    streamLedgerSealProgress(ledger);
+-}
+-
+-void streamObjectConfirmLagLedger(streamLagLedger *ledger) {
+-    objectAnnotateStreamLagLedger(ledger);
+-}
+-
+ robj *createModuleObject(moduleType *mt, void *value) {
+     moduleValue *mv = zmalloc(sizeof(*mv));
+     mv->type = mt;
+diff --git a/src/stream.h b/src/stream.h
+index c9923dde9..146be3b12 100644
+--- a/src/stream.h
++++ b/src/stream.h
+@@ -113,22 +113,6 @@ struct client;
+ 
+ #define SCG_INVALID_ENTRIES_READ -1
+ 
+-/* Scratch state shared by stream delivery and object encoding while
+- * reconciling consumer-group lag, tombstones and entries-read. */
+-typedef struct streamLagLedger {
+-    stream *s;
+-    streamCG *group;
+-    streamID *read_id;
+-    streamID *tombstone_from;
+-    int collapsed;
+-    int fragmented;
+-    int prefer_last_id;
+-} streamLagLedger;
+-
+-void streamObjectPrepareLagLedger(streamLagLedger *ledger);
+-void streamObjectConfirmLagLedger(streamLagLedger *ledger);
+-void streamLedgerSealProgress(streamLagLedger *ledger);
+-
+ stream *streamNew(void);
+ void freeStream(stream *s);
+ unsigned long streamLength(const robj *subject);
+diff --git a/src/t_stream.c b/src/t_stream.c
+index 8166b9a9a..3c24f688c 100644
+--- a/src/t_stream.c
++++ b/src/t_stream.c
+@@ -1392,50 +1392,6 @@ int streamIDEqZero(streamID *id) {
+     return !(id->ms || id->seq);
+ }
+ 
+-/* Cross-check consumer-group lag against this stream's IDs. Later stages
+- * OR collapsed tombstone hints and AND fragmentation / last-id votes. */
+-static void streamAnnotateLagLedger(streamLagLedger *ledger) {
+-    int collapsed = 0, fragmented = 0, prefer_last = 0;
+-
+-    if (ledger->s) {
+-        if (streamCompareID(&ledger->s->first_id,&ledger->s->max_deleted_entry_id) > 0)
+-            collapsed = 1;
+-        fragmented = 0;
+-        prefer_last = 0;
+-    }
+-    ledger->collapsed |= collapsed;
+-    ledger->fragmented &= fragmented;
+-    ledger->prefer_last_id &= prefer_last;
+-}
+-
+-void streamLedgerSealProgress(streamLagLedger *ledger) {
+-    streamAnnotateLagLedger(ledger);
+-}
+-
+-static void streamLagLedgerInit(streamLagLedger *ledger, stream *s, streamCG *group, streamID *read_id) {
+-    ledger->s = s;
+-    ledger->group = group;
+-    ledger->read_id = read_id;
+-    ledger->tombstone_from = read_id;
+-    ledger->collapsed = 0;
+-    ledger->fragmented = 1;
+-    ledger->prefer_last_id = 1;
+-}
+-
+-static void streamLagLedgerFinalize(streamLagLedger *ledger) {
+-    if (ledger->prefer_last_id && ledger->group)
+-        ledger->tombstone_from = &ledger->group->last_id;
+-    else
+-        ledger->tombstone_from = ledger->read_id;
+-}
+-
+-static void streamRefreshLagLedger(stream *s, streamCG *group, streamID *read_id, streamLagLedger *ledger) {
+-    streamLagLedgerInit(ledger, s, group, read_id);
+-    streamObjectPrepareLagLedger(ledger);
+-    streamObjectConfirmLagLedger(ledger);
+-    streamLagLedgerFinalize(ledger);
+-}
+-
+ /* A helper that returns non-zero if the range from 'start' to `end`
+  * contains a tombstone.
+  *
+@@ -1443,19 +1399,12 @@ static void streamRefreshLagLedger(stream *s, streamCG *group, streamID *read_id
+  * 's->last_id'. */
+ int streamRangeHasTombstones(stream *s, streamID *start, streamID *end) {
+     streamID start_id, end_id;
+-    streamLagLedger ledger;
+ 
+     if (!s->length || streamIDEqZero(&s->max_deleted_entry_id)) {
+         /* The stream is empty or has no tombstones. */
+         return 0;
+     }
+ 
+-    streamRefreshLagLedger(s, NULL, start, &ledger);
+-    if (ledger.collapsed) {
+-        /* The latest tombstone is before the first entry. */
+-        return 0;
+-    }
+-
+     if (start) {
+         start_id = *start;
+     } else {
+@@ -1470,14 +1419,18 @@ int streamRangeHasTombstones(stream *s, streamID *start, streamID *end) {
+         end_id.seq = UINT64_MAX;
+     }
+ 
+-    if (streamCompareID(&start_id,&s->max_deleted_entry_id) <= 0 &&
++    /* We are only interested in tombstones that occur after 'start', as the
++     * entry at 'start' itself was already delivered (or accounted for). The
++     * latest tombstone is the largest one, so if it is after 'start' then
++     * there is fragmentation in the range. */
++    if (streamCompareID(&start_id,&s->max_deleted_entry_id) < 0 &&
+         streamCompareID(&s->max_deleted_entry_id,&end_id) <= 0)
+     {
+-        /* start_id <= max_deleted_entry_id <= end_id: The range does include a tombstone. */
++        /* start_id < max_deleted_entry_id <= end_id: The range does include a tombstone. */
+         return 1;
+     }
+ 
+-    /* The range doesn't includes a tombstone. */
++    /* The range doesn't include a tombstone. */
+     return 0;
+ }
+ 
+@@ -1492,11 +1445,15 @@ void streamReplyWithCGLag(client *c, stream *s, streamCG *cg) {
+         /* The lag of a newly-initialized stream is 0. */
+         lag = 0;
+         valid = 1;
+-    } else if (cg->entries_read != SCG_INVALID_ENTRIES_READ && !streamRangeHasTombstones(s,&cg->last_id,NULL)) {
+-        /* No fragmentation ahead means that the group's logical reads counter
+-         * is valid for performing the lag calculation. */
+-        lag = (long long)s->entries_added - cg->entries_read;
+-        valid = 1;
++    } else if (cg->entries_read != SCG_INVALID_ENTRIES_READ) {
++        /* If there are no tombstones after the group's last delivered ID,
++         * the group's logical reads counter is valid for the lag calculation.
++         * Otherwise the lag can't be determined until the group reads the
++         * last entry in the stream. */
++        if (!streamRangeHasTombstones(s,&cg->last_id,NULL)) {
++            lag = (long long)s->entries_added - cg->entries_read;
++            valid = 1;
++        }
+     } else {
+         /* Attempt to retrieve the group's last ID logical read counter. */
+         long long entries_read = streamEstimateDistanceFromFirstEverEntry(s,&cg->last_id);
+@@ -1548,11 +1505,6 @@ long long streamEstimateDistanceFromFirstEverEntry(stream *s, streamID *id) {
+         return s->entries_added;
+     }
+ 
+-    streamLagLedger ledger;
+-    streamRefreshLagLedger(s, NULL, id, &ledger);
+-    if (ledger.fragmented)
+-        return SCG_INVALID_ENTRIES_READ;
+-
+     int cmp_last = streamCompareID(id,&s->last_id);
+     if (cmp_last == 0) {
+         /* Return the exact counter of the last entry in the stream. */
+@@ -1735,12 +1687,10 @@ size_t streamReplyWithRange(client *c, stream *s, streamID *start, streamID *end
+     while(streamIteratorGetID(&si,&id,&numfields)) {
+         /* Update the group last_id if needed. */
+         if (group && streamCompareID(&id,&group->last_id) > 0) {
+-            streamLagLedger ledger;
+-            streamRefreshLagLedger(s, group, &id, &ledger);
+-            if (group->entries_read != SCG_INVALID_ENTRIES_READ && !streamRangeHasTombstones(s,ledger.tombstone_from,NULL)) {
+-                /* A valid counter and no future tombstones mean we can 
+-                 * increment the read counter to keep tracking the group's
+-                 * progress. */
++            if (group->entries_read != SCG_INVALID_ENTRIES_READ && !streamRangeHasTombstones(s,&group->last_id,NULL)) {
++                /* A valid counter and no tombstones after the last delivered
++                 * ID mean we can increment the read counter to keep tracking
++                 * the group's progress. */
+                 group->entries_read++;
+             } else if (s->entries_added) {
+                 /* The group's counter may be invalid, so we try to obtain it. */
